@@ -1,0 +1,226 @@
+{
+  "cache_ttl_minutes": 60,
+  "share_main_setup": true,
+  "quota_cooldown_hours": 24,
+  "budget_reserve_usd": 5,
+  "rate_limit_wait_max_seconds": 60,
+  "efforts": [
+    "medium",
+    "high",
+    "xhigh"
+  ],
+  "platforms": {
+    "codex": {
+      "enabled": true,
+      "default_model": "sol"
+    },
+    "claude": {
+      "enabled": true,
+      "default_model": "opus"
+    },
+    "agy": {
+      "enabled": true,
+      "default_model": "neon"
+    },
+    "grok": {
+      "enabled": true,
+      "default_model": "grok"
+    },
+    "cursor": {
+      "enabled": true,
+      "default_model": "grok"
+    }
+  },
+  "apis": {
+    "openai-api": {
+      "kind": "openai",
+      "vendor": "openai",
+      "base_url": null,
+      "default_model": "sol"
+    },
+    "anthropic-api": {
+      "kind": "anthropic",
+      "vendor": "anthropic",
+      "base_url": null,
+      "default_model": "opus"
+    },
+    "gemini-api": {
+      "kind": "gemini",
+      "vendor": "google",
+      "base_url": null,
+      "default_model": "neon"
+    },
+    "xai-api": {
+      "kind": "openai",
+      "vendor": "xai",
+      "base_url": "https://api.x.ai/v1",
+      "default_model": "grok"
+    }
+  },
+  "tiers": {
+    "low": [
+      {
+        "use": "grok",
+        "model": "grok",
+        "effort": "high",
+        "priority": 1
+      },
+      {
+        "use": "cursor",
+        "model": "grok",
+        "effort": "high",
+        "priority": 2
+      },
+      {
+        "use": "codex",
+        "model": "sol",
+        "effort": "medium",
+        "priority": 3
+      },
+      {
+        "use": "agy",
+        "model": "neon",
+        "effort": "medium",
+        "priority": 4
+      },
+      {
+        "use": "agy",
+        "model": "carbon",
+        "effort": "medium",
+        "priority": 5
+      }
+    ],
+    "medium": [
+      {
+        "use": "agy",
+        "model": "neon",
+        "effort": "high",
+        "priority": 1
+      },
+      {
+        "use": "agy",
+        "model": "carbon",
+        "effort": "high",
+        "priority": 2
+      },
+      {
+        "use": "codex",
+        "model": "sol",
+        "effort": "high",
+        "priority": 3
+      },
+      {
+        "use": "codex",
+        "model": "astra",
+        "effort": "high",
+        "priority": 4
+      },
+      {
+        "use": "cursor",
+        "model": "opus",
+        "effort": "high",
+        "priority": 5
+      }
+    ],
+    "high": [
+      {
+        "use": "agy",
+        "model": "neon",
+        "effort": "xhigh",
+        "priority": 1
+      },
+      {
+        "use": "agy",
+        "model": "carbon",
+        "effort": "high",
+        "priority": 2
+      },
+      {
+        "use": "codex",
+        "model": "astra",
+        "effort": "xhigh",
+        "priority": 3
+      },
+      {
+        "use": "cursor",
+        "model": "opus",
+        "effort": "xhigh",
+        "priority": 4
+      }
+    ],
+    "ultra": [
+      {
+        "use": "codex",
+        "model": "astra",
+        "effort": "xhigh",
+        "priority": 1
+      },
+      {
+        "use": "agy",
+        "model": "neon",
+        "effort": "xhigh",
+        "priority": 2
+      },
+      {
+        "use": "cursor",
+        "model": "opus",
+        "effort": "xhigh",
+        "priority": 3
+      }
+    ]
+  },
+  "prices": {
+    "gpt-6-astra": [
+      10.0,
+      1.0,
+      50.0
+    ],
+    "gpt-6.1-sol": [
+      2.0,
+      0.2,
+      10.0
+    ],
+    "claude-opus-5-5": [
+      4.0,
+      0.2,
+      20.0
+    ],
+    "claude-fable-5-1": [
+      10.0,
+      0.25,
+      50.0
+    ],
+    "gemini-4-neon": [
+      3.0,
+      0.15,
+      15.0
+    ],
+    "gemini-4-carbon": [
+      4.0,
+      0.2,
+      20.0
+    ],
+    "gemini-4-argon": [
+      4.0,
+      0.2,
+      20.0
+    ],
+    "gemini-4-hydrogen": [
+      1.5,
+      0.075,
+      7.5
+    ]
+  },
+  "fallback_price": [
+    10.0,
+    1.0,
+    50.0
+  ],
+  "accounts": {},
+  "tier_timeout_seconds": {
+    "low": 300,
+    "medium": 1200,
+    "high": 1800,
+    "ultra": 3600
+  }
+}
