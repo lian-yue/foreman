@@ -36,7 +36,7 @@ foreman watch <name> -f                                      # live progress
 foreman sessions
 ```
 
-Run long tasks in the background and read `foreman show` / `watch` instead of waiting blind. To add something while it runs, `foreman send <name> "..."` hands it over at its next point (Codex: inside the current turn; agy, Claude Code and plain runs: right after the current turn, same conversation); `--now` interrupts the current turn and takes the message at once. Exit codes: 0 ok · 1 failed / timed out · 3 nothing available (the report says why each candidate was skipped: use your own subagent) · 4 quota hit · 5 not signed in · 6 API not asked for · 7 names your own platform · 8 write scope overlaps a running task (with --on-conflict refuse, or wait that ran out of time).
+Run long tasks in the background and read `foreman show` / `watch` instead of waiting blind. To add something while it runs, `foreman send <name> "..."` hands it over at its next point (Codex: inside the current turn; agy, Claude Code and plain runs: right after the current turn, same conversation); `--now` interrupts the current turn and takes the message at once. Exit codes: 0 ok · 1 failed / timed out · 3 nothing available (the report says why each candidate was skipped: use your own subagent) · 4 quota hit · 5 not signed in · 6 API not asked for · 7 names your own platform · 8 write scope overlaps a running task (with --on-conflict refuse, or wait that ran out of time) · 9 paused: the agent asked you a question (answer with `foreman send`).
 
 ## Quota, accounts, availability
 
@@ -84,6 +84,7 @@ Everything foreman does is configured, not written here: routing, accounts, appr
 | "中等再加上 cursor opus" / "级别恢复默认" | `foreman tier add medium "cursor opus"` / `foreman tier reset [tier]` |
 | "审批用 auto，然后自己的 opus" / "审批用自己的 sonnet" | `foreman approval set "auto, 自己的 opus"` / `foreman approval set "自己的 sonnet"` |
 | "审批恢复默认" | `foreman approval reset` |
+| "它的问题先问 gemini，再问你" / "问题你来答" / "别让它问" | `foreman consult set "agy neon 高, 你来"` / `foreman consult reset` / `foreman consult set none` |
 | "删除 agy d 账户" / "优先用 c" / "c 和 d 均衡" | `foreman account remove agy d` / `foreman account order agy c,main` / `foreman account priority agy c 2` + `... d 2` |
 | "暂时不用 X" / "X 额度有了" | `foreman pause X` / `foreman clear X` |
 | "清理模型缓存 / 刷新 agy c 的模型" | `foreman refresh` / `foreman refresh agy c` (model lists are per account, cached 1 h; a family without a version is always that account's newest) |
@@ -92,6 +93,11 @@ Everything foreman does is configured, not written here: routing, accounts, appr
 ## Keep tasks small
 
 One clear goal per run, scoped to named files or a folder. Split big jobs into several runs, which also spreads them across agents. Don't send one task to several agents unless the user wants a comparison.
+
+## Context and questions: work with it like your own subagent
+
+- **Context:** it starts cold. When it needs what you know from this conversation (decisions, findings, the user's wishes), write that to a file and pass `--context <file>` (repeatable): it goes before the task, like forking your context into a subagent.
+- **Questions:** every brief tells the agent to stop and end with `QUESTION: ...` when it needs a decision or information it can't find. Who answers is a chain (config `consult.chain`, `foreman consult set "..."`, or `--consult` per run): `model:<request>` answers at once (e.g. `--consult "agy d neon 高, 你来"`), `host` (default) or `self[:model]` pauses the run with exit **9** and the question in the report. Then answer it: from what you know, after asking the user, or after talking it over with your own subagent (`self:opus`) or another agent (`foreman run --use ... --mode read`), and continue with `foreman send <name> "<answer>"`. `--consult none` tells it not to ask.
 
 ## Writing the brief
 

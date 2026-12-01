@@ -173,6 +173,23 @@ class Inbox(unittest.TestCase):
         self.assertEqual(inbox.take("ib"), [])
 
 
+class Consult(unittest.TestCase):
+    def test_question_marker(self):
+        from fm import consult
+        cfg = {"consult": {"marker": "QUESTION:"}}
+        self.assertEqual(consult.question_in(cfg, "did x\nQUESTION: which port?"), "which port?")
+        self.assertIsNone(consult.question_in(cfg, "done, no questions"))
+        self.assertIsNone(consult.question_in(cfg, "see QUESTION: inline mention"))   # not at a line start
+
+    def test_chain_pauses_for_host(self):
+        from fm import consult
+        import argparse
+        job = argparse.Namespace(consult=["host"], cd="/tmp")
+        self.assertEqual(consult.answer({}, job, "q", lambda m: None), (None, "host"))
+        job.consult = ["none"]
+        self.assertEqual(consult.answer({}, job, "q", lambda m: None), (None, "none"))
+
+
 class Requests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

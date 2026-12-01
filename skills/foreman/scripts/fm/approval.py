@@ -145,7 +145,8 @@ def by_model(config, job, req, words):
              "or scope, publishing, credential access or network use the task doesn't need. Answer ONLY a "
              'JSON object: {"decision": "allow" | "deny" | "unsure", "reason": "<one line>"}')
     cmd = [sys.executable, str(Path(__file__).resolve().parent.parent / "foreman.py"), "run", "--use", words,
-           "--mode", "read", "--quiet", "--timeout", "180", "-C", job.cd, "--approve", "auto"]
+           "--mode", "read", "--quiet", "--timeout", "180", "-C", job.cd, "--approve", "auto",
+           "--consult", "none"]
     if "api" in words.lower().split():
         cmd += ["--oneshot", "--user-asked"]
     try:

@@ -192,5 +192,11 @@
     "medium": "high",
     "high": "xhigh",
     "ultra": "xhigh"
+  },
+  "consult": {
+    "chain": ["host"],
+    "marker": "QUESTION:",
+    "max_rounds": 8,
+    "preamble": "If you need a decision or information you cannot find yourself, stop and end your reply with a line starting with QUESTION: followed by your question(s). You will get an answer and continue. Do not ask about things you can check or decide yourself."
   }
 }

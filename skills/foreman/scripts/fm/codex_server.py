@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import approval, inbox
+from . import approval, consult, inbox
 from .acp import Client
 from .backends import Result, one_line
 from .store import now
@@ -108,7 +108,7 @@ def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
                                                f"{p.get('reason') or ''}", raw=p))
             return {"permissions": p.get("permissions") if ok else {}, "scope": "turn"}
         if method == "item/tool/requestUserInput":
-            return {"answers": {}}
+            return {"answers": consult.native_answers(config, job, p.get("questions") or [], say)}
         return None
 
     cmd = server_command(job)
