@@ -1,0 +1,61 @@
+---
+name: foreman
+description: Hand coding tasks to other AI coding agents the way you would to your own subagents — Codex CLI, Claude Code, Google Antigravity (agy), Grok Build, Cursor CLI, or the OpenAI / Anthropic / Gemini / xAI APIs — with several accounts per platform, routing by task difficulty (low / medium / high / ultra) with priorities and load balancing, automatic fallback on quota limits, and readable conversation transcripts. Use when the user says foreman / delegate / dispatch / farm out / 第三方 / 分配 / 委派, names another agent, platform, model or account ("agy c neon 高", "cursor grok", "sol 超高", "gemini api carbon", "agy gglianyue"), asks to use or not use one ("不要用 X", "暂时不用 X", "X 额度有了"), asks about quota, balances, accounts or newer model versions, or wants work run in parallel. When the request names your own platform ("claude opus" inside Claude Code, "sol" inside Codex) or says "your own subagent", use your own subagent instead.
+---
+
+# foreman: other agents as subagents
+
+You dispatch: judge the task, pick a difficulty tier (or what the user named), write the brief, run it, check the result, follow up. foreman picks the platform, account, model and effort, skips whatever is out of quota, paused or signed out, and returns one report.
+
+Run it as `python3 <this skill's folder>/scripts/foreman.py` (below: `foreman`). Python 3.9+; nothing else to install for the CLI platforms.
+
+## Your own subagent first, when it names you
+
+You are "self": the platform you run in, signed in as your own account — desktop app or CLI makes no difference. If the request names you ("opus 高" inside Claude Code, "sol" inside Codex) or says "own subagent / 自己", do not use foreman: start your own subagent. `foreman resolve <request>` says `"self": true` when that is the case (it finds its host from the process tree). Not self, so through foreman: another platform ("cursor opus" is Cursor's Opus), or another account of your platform ("claude work opus", an account signed in as a different email).
+
+While `foreman run` / `send` works, its steps stream to stderr live; run it in the background (or follow `foreman watch <name> -f`) to keep an eye on it.
+
+## Picking
+
+- **By difficulty** (the default): `foreman run --tier low|medium|high|ultra "<brief>"`. low = small, well-defined changes or lookups; medium = ordinary feature/bug work (the default); high = hard debugging, cross-module design, subtle concurrency; ultra = the hardest problems. The tier's routing table is in config (`foreman tiers` shows it).
+- **What the user named**: `foreman run --use "<their words>" "<brief>"`, e.g. `--use "agy c neon 高"`, `--use "cursor grok"`, `--use "sol 超高"`. Effort words: 中 / medium, 高 / high, 超高 / xhigh. Never low.
+  - A platform's own models need no platform name: sol/astra/gpt → codex, opus/fable/sonnet → claude, neon/carbon/gemini → agy, grok → grok.
+  - Another vendor's model on a platform needs the platform: "cursor grok", "agy opus", "cursor opus".
+  - Accounts by name or email, fuzzy: "agy c", "agy gglianyue". Several matches are all usable.
+  - Not sure what a request means? `foreman resolve <words>` prints provider, accounts, model id and effort.
+- **APIs** ("openai api", "anthropic api opus", "gemini api carbon 中") cost money: use them only when the user asks (`--user-asked`), unless the user's config routes a tier to them. `--oneshot` gives one text answer with no tools (cheaper); without it the vendor's CLI runs as a full agent on the key.
+
+## Running and talking to it
+
+```
+foreman run --tier medium -C /abs/repo "<brief>"            # writes by default; --mode read | full
+foreman run --use "agy c neon 高" --mode read -f brief.md
+foreman send <name> "<follow-up>"                            # same agent, account, model, conversation
+foreman show <name>                                          # the whole conversation: requests, steps, answers
+foreman watch <name> -f                                      # live progress
+foreman sessions
+```
+
+Run long tasks in the background and read `foreman show` / `watch` instead of waiting blind. Exit codes: 0 ok · 1 failed / timed out · 3 nothing available (the report says why each candidate was skipped: use your own subagent) · 4 quota hit · 5 not signed in · 6 API not asked for · 7 names your own platform.
+
+## Quota, accounts, availability
+
+- Out of quota → that account cools down until its reset + 1 minute (or the default hours when no reset is given) and the task moves on by itself. Cooldowns are still checked once per cache TTL (default 1 h): quotas come back early.
+- Status is cached (TTL); `foreman status [provider] [--quota]` reads it, `--refresh` checks now, `foreman refresh` forgets the cache ("更新下缓存").
+- "X 额度有了" / "X 可以用了" → `foreman clear <provider>[/<account>]`, then it gets one try.
+- "暂时不用 X" → `foreman pause X` (provider, provider/account, or model family); "继续用 X" → `foreman resume X`. "不要用 X" for one task → `--exclude X`.
+- Accounts: `foreman account list`, `account add <provider> <name>`, the user signs in with `account login <provider> <name>` in a terminal (never enter codes or passwords for them), `account order <provider> c,main` (first = default), `account priority <provider> <name> <n>` (same number = share the work per task), `account label <provider> <name> [email]`, `account share <provider> <name> on|off` (on, the default from `share_main_setup`: the account links to the main setup's config, plugins, skills and MCP servers, never its sign-in or conversations; off: a fully separate folder). `status` warns when two accounts look like the same sign-in.
+- API keys: the user pipes the key into `foreman key <api> [account] [--base-url URL]`; never put a key on a command line or in a file yourself. Balances: "openai api 有 50 刀" → `foreman balance openai-api 50 [--account a]`; foreman subtracts each call's estimated cost and stops below the reserve.
+- Newer model versions are picked up by themselves (a family without a version = its newest); `foreman models [provider]` lists own and third-party models.
+
+## Keep tasks small
+
+One clear goal per run, scoped to named files or a folder. Split big jobs into several runs, which also spreads them across agents. Don't send one task to several agents unless the user wants a comparison.
+
+## Writing the brief
+
+The agent starts with zero context. Give it: the goal and what "done" means; absolute paths, commands, constraints; what is already known or ruled out; what to return ("end with what you changed and the test output", "file:line for each finding").
+
+## After it returns
+
+The report is a claim, not proof. Look at the diff, run the tests or spot-check the file:line references you rely on. If it fell short, `foreman send <name>` first, then a higher tier. Tell the user which platform, account and model did the work.

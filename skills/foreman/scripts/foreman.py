@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""foreman: hand a task to a third-party coding agent (Codex, Claude Code, Antigravity, Grok, Cursor)
+or an API, and get one clean report back, the way a subagent would return.
+
+  run       run a task: by difficulty tier (routing) or on what a request names ("agy c neon 高")
+  send      continue a conversation by name;  show: read it;  watch: follow its progress
+  resolve   turn a request into provider / accounts / model / effort (or "use your own subagent")
+  status    providers, accounts, quota, cooldowns, balances, pauses (cached; --refresh checks now)
+  models    model lists (cached);  refresh: forget the status cache so everything is checked again
+  account   list / add / login / remove / order / priority / label
+  key       store an API key (read from stdin);  balance: state an API balance
+  pause / resume   stop / allow a provider, account or model;  clear: lift cooldowns / API blocks
+  tiers     the routing table;  migrate: import the old ~/.claude/foreman setup
+"""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fm import accounts, apis, catalog, routing, status, store  # noqa: E402
+from fm import request as req_mod  # noqa: E402
+from fm import run as runner  # noqa: E402
+from fm.providers import ACCOUNT_RE, MAIN, all_providers  # noqa: E402
+
+
+def die(msg, code=2):
+    print(f"foreman: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def setup():
+    config = store.load_config()
+    return config, all_providers(config)
+
+
+def provider_or_die(providers, name):
+    p = providers.get(name) or next((x for x in providers.values() if name in x.aliases), None)
+    if not p:
+        die(f"unknown provider '{name}' (known: {', '.join(providers)})")
+    return p
+
+
+# ---------------------------------------------------------------- run / send
+
+def cmd_run(args):
+    config, providers = setup()
+    prompt = runner.read_prompt(args.prompt, args.prompt_file)
+    if not prompt:
+        die("no task given (pass text, pipe stdin, or use --prompt-file)")
+    efforts = config.get("efforts", ["medium", "high", "xhigh"])
+    spec = None
+    if args.use or args.agent:
+        spec = req_mod.parse(args.use or "", config, providers) if args.use else \
+            {"provider": None, "accounts": [], "family": None, "version": None, "effort": None, "fast": False,
+             "self": False, "api": False}
+        if args.agent:
+            spec["provider"] = provider_or_die(providers, args.agent).name
+        if args.model:
+            spec["family"] = args.model
+        if args.account:
+            p = providers[spec["provider"]] if spec.get("provider") else None
+            spec["accounts"] = accounts.match(config, p, args.account.split(",")) if p else []
+            if p and not spec["accounts"]:
+                die(f"no {p.name} account matches '{args.account}' (see `foreman account list {p.name}`)")
+        p = providers[spec["provider"]] if spec.get("provider") else None
+        if p and p.kind == "cli" and not spec.get("self"):
+            names = spec["accounts"] or [n for n, _ in accounts.accounts(config, p)]
+            names = [n for n in names if not req_mod.is_self(config, providers, p.name, n)]
+            if not names:
+                spec["self"] = True
+            spec["accounts"] = names
+        if spec.get("self"):
+            print(json.dumps({"self": True, "model": spec.get("family"), "effort": args.effort or spec.get("effort")}))
+            die("that names the platform this runs inside: use your own subagent instead", runner.EXIT_SELF)
+        if not spec.get("provider"):
+            die(f"'{args.use}' names no provider or model foreman knows; see `foreman resolve` / `foreman models`")
+    effort = args.effort or (spec or {}).get("effort")
+    if effort and effort not in efforts:
+        die(f"effort {effort} is not allowed (allowed: {', '.join(efforts)})")
+
+    if spec:
+        p = providers[spec["provider"]]
+        if p.kind == "api" and not args.user_asked:
+            die(f"{p.name} is used only when the user asks for it; pass --user-asked once they have", runner.EXIT_NOT_ASKED)
+        cands = routing.named_candidates(config, p, spec, effort or "high")
+        if args.exact_model:
+            for c in cands:
+                c.exact = True
+        tier = None
+    else:
+        tier = routing.TIER_WORDS.get((args.tier or "medium").lower())
+        if not tier:
+            die(f"unknown tier '{args.tier}' (low / medium / high / ultra)")
+        cands = routing.tier_candidates(config, providers, tier)
+        if effort:
+            for c in cands:
+                c.effort = effort
+    excl = {x.strip().lower() for x in (args.exclude or "").split(",") if x.strip()}
+    if excl:
+        cands = [c for c in cands if not ({c.provider.name, c.key, c.model, c.account} & excl)]
+    if not cands:
+        die("no candidate for this task (check `foreman tiers`, accounts and --exclude)", runner.EXIT_NONE)
+
+    name = args.name or runner.unique_name(tier or spec["provider"].removesuffix("-api"))
+    job = argparse.Namespace(mode=args.mode, cd=str(Path(args.cd).expanduser().resolve()), add_dir=args.add_dir,
+                             image=args.image, schema=args.schema, resume=None, quiet=args.quiet,
+                             oneshot=args.oneshot, files=args.file,
+                             timeout=args.timeout or (config.get("tier_timeout_seconds", {}).get(tier) if tier else 0))
+    if not Path(job.cd).is_dir():
+        die(f"--cd {job.cd} is not a directory")
+    if not args.quiet:
+        print(f"started: {name}  (watch: foreman watch {name} · conversation: foreman show {name})",
+              file=sys.stderr, flush=True)
+    out, tried = runner.run_task(config, job, cands, prompt, name, quiet=args.quiet)
+    runner.report(out, tried, name, job, store.load_state())
+    if args.out and out and out.res.final:
+        Path(args.out).expanduser().write_text(out.res.final)
+    sys.exit(runner.exit_code(out))
+
+
+def cmd_send(args):
+    """Continue a conversation like SendMessage to a subagent: same provider, account, model,
+    effort, folder and agent conversation."""
+    config, providers = setup()
+    rec = runner.load_sessions().get(args.name)
+    if not rec:
+        die(f"no conversation named '{args.name}' (see `foreman sessions`)")
+    if runner.is_running(rec):
+        die(f"'{args.name}' is still running; follow it with `foreman watch {args.name} -f` and send when it ends")
+    p = provider_or_die(providers, rec["provider"])
+    oneshot = rec.get("mode") == "oneshot"
+    if not oneshot and not rec.get("session"):
+        die(f"'{args.name}' stopped before the agent opened a conversation; start a new run")
+    prompt = runner.read_prompt(args.prompt, args.prompt_file)
+    if not prompt:
+        die("no message given (pass text or pipe stdin)")
+    cand = routing.Candidate(p, rec["account"], rec["model"], rec["effort"], (0, 0), exact=True)
+    job = argparse.Namespace(mode=args.mode or rec.get("mode", "write"), cd=rec["cd"], add_dir=None, image=None,
+                             schema=None, resume="history" if oneshot else rec["session"], quiet=args.quiet,
+                             oneshot=oneshot, files=args.file, timeout=args.timeout)
+    if p.name == "grok" and job.mode != rec.get("mode", "write"):
+        die(f"grok keeps a conversation's sandbox ({rec.get('mode')}); start a new run for --mode {job.mode}")
+    out, tried = runner.run_task(config, job, [cand], prompt, args.name, quiet=args.quiet, follow_up=True)
+    runner.report(out, tried, args.name, job, store.load_state())
+    sys.exit(runner.exit_code(out))
+
+
+def cmd_show(args):
+    """A conversation as text: every turn's request, the agent's steps and its answer."""
+    rec = runner.load_sessions().get(args.name)
+    path = runner.session_dir(args.name) / "transcript.md"
+    if not rec and not path.exists():
+        die(f"no conversation named '{args.name}'")
+    if rec:
+        state = "RUNNING" if runner.is_running(rec) else "idle"
+        print(f"<!-- {args.name}: {rec.get('provider')}/{rec.get('account')} · {rec.get('model')} · "
+              f"{rec.get('effort')} · {rec.get('turns', 0)} turns · {state} · {rec.get('cd')} -->")
+    if path.exists():
+        print(path.read_text(errors="replace"))
+    if rec and runner.is_running(rec) and rec.get("run_dir"):
+        live = Path(rec["run_dir"]) / "progress.log"
+        print("\n## Turn in progress\n")
+        print((Path(rec["run_dir"]) / "prompt.md").read_text(errors="replace").strip() if (Path(rec["run_dir"]) / "prompt.md").exists() else "")
+        if live.exists():
+            print("\n```\n" + live.read_text(errors="replace").strip() + "\n```")
+
+
+def cmd_watch(args):
+    import time
+    rec = runner.load_sessions().get(args.name)
+    if not rec or not rec.get("run_dir"):
+        die(f"no live progress for '{args.name}'")
+    running = runner.is_running(rec)
+    print(f"{args.name}: {rec.get('provider')}/{rec.get('account')} / {rec.get('model')} / {rec.get('effort')} - "
+          f"{'running' if running else 'finished'}", flush=True)
+    run_dir, offset = rec["run_dir"], 0
+    log = Path(run_dir) / "progress.log"
+    if log.exists():
+        sys.stdout.write("".join(log.read_text(errors="replace").splitlines(True)[-args.lines:]))
+        offset = log.stat().st_size
+    try:
+        while args.follow and running:
+            time.sleep(1)
+            rec = runner.load_sessions().get(args.name) or rec
+            running = runner.is_running(rec)
+            if rec.get("run_dir") != run_dir:
+                run_dir, offset = rec["run_dir"], 0
+                log = Path(run_dir) / "progress.log"
+            if log.exists():
+                with open(log, errors="replace") as f:
+                    f.seek(offset)
+                    sys.stdout.write(f.read())
+                    offset = f.tell()
+                sys.stdout.flush()
+    except KeyboardInterrupt:
+        return
+
+
+def cmd_sessions(args):
+    s = runner.load_sessions()
+    for name in sorted(s, key=lambda n: s[n]["last"], reverse=True)[:args.limit]:
+        r = s[name]
+        print(f"{name:<22} {r.get('provider', ''):<14} {r.get('account', ''):<8} {r.get('model', ''):<26} "
+              f"turns {r.get('turns', 0):<3} last {r['last'][5:16]}  {'RUNNING  ' if runner.is_running(r) else ''}{r.get('cd', '')}")
+
+
+# ---------------------------------------------------------------- resolve / status / models
+
+def cmd_resolve(args):
+    config, providers = setup()
+    spec = req_mod.parse(" ".join(args.text), config, providers)
+    p = providers.get(spec["provider"]) if spec["provider"] else None
+    if p and not spec["self"]:
+        family = spec["family"] or p.settings.get("default_model")
+        try:
+            spec["model"], spec["runs_at_effort"] = catalog.pick(config, p, family, spec["version"],
+                                                                 spec["effort"] or "high", spec["fast"])
+        except (LookupError, RuntimeError) as e:
+            spec["model_error"] = str(e)[:300]
+        spec["accounts_in_order"] = spec["accounts"] or [n for n, _ in accounts.accounts(config, p)]
+    print(json.dumps(spec, indent=2, ensure_ascii=False))
+
+
+def _fmt_quota(rows):
+    if not rows:
+        return "-"
+    return "; ".join(f"{r['label']} {r['left']:.0f}%" + (f" (resets {r['reset'][5:16].replace('T', ' ')})" if r.get("reset") else "")
+                     for r in rows)
+
+
+def cmd_status(args):
+    config, providers = setup()
+    state = store.load_state()
+    if args.refresh:
+        status.drop()
+    host = req_mod.host_platform()
+    print(f"host: {host or 'unknown'} · cache TTL {config.get('cache_ttl_minutes', 60)} min · "
+          f"config {store.CONFIG_FILE}")
+    for p in providers.values():
+        if args.provider and p.name != args.provider:
+            continue
+        head = f"\n{p.name}" + (" (host: use your own subagent)" if p.name == host else "")
+        if p.kind == "cli" and not p.installed():
+            print(head + f": {p.binary} not installed")
+            continue
+        print(head + f"  [{p.kind}, {p.vendor}]")
+        for name, rec in accounts.accounts(config, p):
+            if not rec.get("email") and p.kind == "cli":
+                rec = dict(rec, email=accounts.remember_identity(config, p, name))   # read locally, no request
+            cand = routing.Candidate(p, name, p.settings.get("default_model") or "", "high", (0, 0))
+            quota = status.get(f"quota|{cand.key}")
+            if quota is None and (args.refresh or args.quota):
+                quota = routing.check_quota(config, cand) and status.get(f"quota|{cand.key}")
+            why = routing.unavailable(config, state, cand)
+            cds = [f"{s} until {v['until'][5:16].replace('T', ' ')}" for s, v, _ in status.cooldowns(cand.key) if s != "all"]
+            line = f"  {accounts.label(name, rec):<32} prio {accounts.priority(config, p, name):<3} " \
+                   f"{'ready' if not why else 'NO: ' + why}" + (f" · cooling: {', '.join(cds)}" if cds else "")
+            if p.kind == "api":
+                bal = apis.balance(state, p.name, name)
+                spent = (state.get("api_spent_total") or {}).get(cand.key)
+                line += (f" · balance ~${bal[2]:.2f} of ${bal[0]:.2f}" if bal else " · balance not stated") + \
+                        (f" · spent ~${spent:.2f}" if spent else "")
+            print(line)
+            if quota:
+                print(f"      quota: {_fmt_quota(quota)}")
+        for a, b, why in accounts.duplicates(config, p):
+            print(f"  ! {a} and {b} look like the same sign-in: {why}")
+    if state.get("paused"):
+        print("\npaused: " + ", ".join(state["paused"]))
+    newer = state.get("newer_versions") or []
+    if newer:
+        print("\nnewer versions seen: " + "; ".join(f"{n['provider']} {n['family']}: {n['was']} -> {n['now']}" for n in newer[-5:]))
+
+
+def cmd_models(args):
+    config, providers = setup()
+    from fm import models as M
+    for p in providers.values():
+        if args.provider and p.name != args.provider:
+            continue
+        try:
+            ids = catalog.catalog(config, p, fresh=args.refresh)
+        except (RuntimeError, OSError, ValueError) as e:
+            print(f"{p.name}: unavailable ({str(e)[:120]})")
+            continue
+        own, other = [], []
+        for fam, mid in sorted(M.newest_by_family(ids, p.vendor).items()):
+            (own if M.vendor_of(mid, p.vendor) == p.vendor else other).append(f"{fam}={mid}")
+        print(f"{p.name}: own: {', '.join(own) or '-'}")
+        if other:
+            print(f"{' ' * len(p.name)}  third-party (say '{p.aliases[0]} <model>'): {', '.join(other)}")
+
+
+def cmd_refresh(args):
+    status.drop(f"catalog|{args.provider}" if args.provider else "")
+    print("status cache cleared: " + (args.provider or "everything") + " will be checked again on next use")
+
+
+def cmd_tiers(args):
+    config, providers = setup()
+    for tier in routing.TIERS:
+        cands = routing.tier_candidates(config, providers, tier)
+        groups = routing.order(config, store.load_state(), cands)
+        print(f"{tier}: " + "  >  ".join(" = ".join(c.label() for c in g) for g in groups))
+
+
+# ---------------------------------------------------------------- accounts, keys, balances
+
+def cmd_account(args):
+    config, providers = setup()
+    if args.action == "list":
+        for p in providers.values():
+            if args.provider and p.name != args.provider:
+                continue
+            print(f"{p.name}: " + "  >  ".join(f"{accounts.label(n, r)}[{accounts.priority(config, p, n)}]"
+                                              for n, r in accounts.accounts(config, p)))
+        return
+    if not args.provider:
+        die(f"account {args.action}: name the provider, e.g. `foreman account {args.action} agy b`")
+    p = provider_or_die(providers, args.provider)
+    names = [n for n, _ in accounts.accounts(config, p)]
+    if args.action == "order":
+        want = [a.strip() for a in ",".join(args.rest).split(",") if a.strip()]
+        unknown = [a for a in want if a not in names]
+        if not want or unknown:
+            die(f"order: give known accounts, first = default, e.g. `foreman account order {p.name} b,main`"
+                + (f" (unknown: {', '.join(unknown)})" if unknown else ""))
+        final = want + [n for n in names if n not in want]
+        def change(c):
+            recs = c.setdefault("accounts", {}).setdefault(p.name, {})
+            for i, n in enumerate(final, 1):
+                recs.setdefault(n, {})["priority"] = i
+        store.update_config(change)
+        print(f"{p.name} accounts now tried in this order: " + " > ".join(final))
+        return
+    name = args.rest[0] if args.rest else None
+    if not name or not ACCOUNT_RE.fullmatch(name):
+        die("give an account name: lowercase letters, digits, - and _ (e.g. b, work)")
+    if args.action == "add":
+        if name in names:
+            die(f"{p.name} account {name} already exists")
+        store.update_config(lambda c: c.setdefault("accounts", {}).setdefault(p.name, {}).setdefault(
+            name, {"priority": len(names) + 1}))
+        if p.kind == "api":
+            print(f"added {p.name} account {name}; store its key with: foreman key {p.name} {name}  (key on stdin)")
+        else:
+            print(f"added {p.name} account {name}; sign it in from a terminal: foreman account login {p.name} {name}")
+        return
+    if args.action == "remove":
+        if name == MAIN or name not in names:
+            die(f"no removable {p.name} account {name}")
+        store.update_config(lambda c: c.get("accounts", {}).get(p.name, {}).pop(name, None))
+        if p.kind == "api":
+            apis.remove_key(p.name, name)
+        status.clear_cooldowns(f"{p.name}/{name}")
+        print(f"removed {p.name} account {name}" + (f"; its sign-in stays in {p.account_dir(name)}" if p.kind == "cli" else ""))
+        return
+    if name not in names:
+        die(f"no {p.name} account {name} (`foreman account add {p.name} {name}` first)")
+    if args.action == "priority":
+        if len(args.rest) < 2 or not args.rest[1].isdigit():
+            die("priority: `foreman account priority <provider> <name> <n>` (same n = share work)")
+        store.update_config(lambda c: c.setdefault("accounts", {}).setdefault(p.name, {}).setdefault(name, {})
+                            .__setitem__("priority", int(args.rest[1])))
+        print(f"{p.name}/{name} priority {args.rest[1]}")
+        return
+    if args.action == "share":
+        val = (args.rest[1] if len(args.rest) > 1 else "").lower()
+        if val not in ("on", "off", "true", "false"):
+            die("share: `foreman account share <provider> <name> on|off` (off = a fully separate folder)")
+        on = val in ("on", "true")
+        store.update_config(lambda c: c.setdefault("accounts", {}).setdefault(p.name, {}).setdefault(name, {})
+                            .__setitem__("share", on))
+        print(f"{p.name}/{name}: " + ("shares the main setup (never sign-in or conversations)" if on else
+                                     "fully separate folder; entries already linked stay until removed by hand"))
+        return
+    if args.action == "label":
+        email = args.rest[1] if len(args.rest) > 1 else None
+        if not email:
+            email = accounts.remember_identity(config, p, name)
+            print(f"{p.name}/{name}: {email or 'the platform keeps no email locally; give it: foreman account label ' + p.name + ' ' + name + ' you@example.com'}")
+            return
+        store.update_config(lambda c: c.setdefault("accounts", {}).setdefault(p.name, {}).setdefault(name, {})
+                            .__setitem__("email", email))
+        print(f"{p.name}/{name} labelled {email}")
+        return
+    if args.action == "login":
+        if p.kind == "api":
+            die(f"APIs use keys: foreman key {p.name} {name}")
+        env = p.env(name) or dict(os.environ)
+        cmd = p.login_command(name)
+        print(f"{p.name} account {name}: sign in with the account you want for it ({' '.join(cmd)}), then exit. "
+              f"Afterwards: foreman account label {p.name} {name}", flush=True)
+        status.drop(f"login|{p.name}/{name}")
+        if os.name == "nt":
+            import subprocess
+            sys.exit(subprocess.call(cmd, env=env))
+        os.execvpe(cmd[0], cmd, env)
+
+
+def cmd_key(args):
+    config, providers = setup()
+    p = provider_or_die(providers, args.api)
+    if p.kind != "api":
+        die(f"{p.name} is a CLI platform; sign it in with `foreman account login {p.name} <name>`")
+    key = sys.stdin.readline().strip() if not sys.stdin.isatty() else __import__("getpass").getpass(f"{p.name} key: ")
+    if not key:
+        die("no key given on stdin")
+    apis.set_key(p.name, args.account, key)
+    store.update_config(lambda c: c.setdefault("accounts", {}).setdefault(p.name, {}).setdefault(args.account, {}))
+    if args.base_url:
+        store.update_config(lambda c: c["accounts"][p.name][args.account].__setitem__("base_url", args.base_url))
+    status.drop(f"login|{p.name}/{args.account}")
+    print(f"key stored for {p.name}/{args.account} (in {store.KEYS_FILE}, mode 600)")
+
+
+def cmd_balance(args):
+    config, providers = setup()
+    p = provider_or_die(providers, args.api)
+    account = args.account or accounts.accounts(config, p)[0][0]
+    apis.set_balance(p.name, account, args.amount)
+    print(f"{p.name}/{account}: balance ${args.amount:.2f} from now; each call's estimated cost is subtracted, "
+          f"stops below ${float(config.get('budget_reserve_usd', 5)):.0f}")
+
+
+# ---------------------------------------------------------------- pause / clear
+
+def cmd_pause(args):
+    def change(st):
+        marks = st.setdefault("paused", [])
+        for t in args.targets:
+            if args.undo:
+                if t in marks:
+                    marks.remove(t)
+            elif t not in marks:
+                marks.append(t)
+    st = store.update_state(change)
+    print("paused: " + (", ".join(st["paused"]) or "nothing"))
+
+
+def cmd_clear(args):
+    """The user says it can be used again: lift its cooldowns and API block; it gets one try."""
+    for t in args.targets:
+        status.clear_cooldowns(t)
+        store.update_state(lambda st: [st.get("api_blocked", {}).pop(k) for k in list(st.get("api_blocked", {}))
+                                       if k == t or k.startswith(t + "/")])
+    print("cleared: " + ", ".join(args.targets))
+
+
+# ---------------------------------------------------------------- migrate
+
+def cmd_migrate(args):
+    """Import the old ~/.claude/foreman setup: extra agy accounts (their sign-ins stay where they
+    are), API keys and stated balances. The old setup keeps working; nothing there is changed."""
+    old = Path(args.source).expanduser()
+    done = []
+    acc_file = old / "agy-accounts.json"
+    if acc_file.exists():
+        names = json.loads(acc_file.read_text()).get("accounts", [])
+        def change(c):
+            recs = c.setdefault("accounts", {}).setdefault("agy", {})
+            for i, n in enumerate(names, 1):
+                rec = recs.setdefault(n, {})
+                rec["priority"] = i
+                if n != MAIN:
+                    rec["home"] = str(old / "agent-homes" / f"agy-{n}")
+        store.update_config(change)
+        done.append(f"agy accounts {', '.join(names)}")
+    env_file = old / "api.env"
+    names = {"OPENAI_API_KEY": "openai-api", "ANTHROPIC_API_KEY": "anthropic-api", "GEMINI_API_KEY": "gemini-api"}
+    if env_file.exists():
+        for line in env_file.read_text().splitlines():
+            k, _, v = line.partition("=")
+            if k.strip() in names and v.strip():
+                apis.set_key(names[k.strip()], MAIN, v.strip().strip("'\""))
+                done.append(f"{names[k.strip()]} key (as account main)")
+    old_state = store.read_json(old / "state.json", {})
+    for agent, b in (old_state.get("api_budget") or {}).items():
+        store.update_state(lambda st, a=agent, b=b: st.setdefault("balances", {}).__setitem__(
+            f"{a}/{MAIN}", {"balance": b["balance"], "spent": b["spent"], "set": b.get("set_at")}))
+        done.append(f"{agent} balance")
+    venv = old / "venv"
+    if venv.exists() and not (store.DATA_DIR / "venv").exists():
+        store.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        (store.DATA_DIR / "venv").symlink_to(venv)
+        done.append("SDK venv (linked)")
+    print("migrated: " + ("; ".join(done) or "nothing found"))
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(prog="foreman", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run", help="run a task (by tier, or on what --use / -a names)")
+    r.add_argument("prompt", nargs="*")
+    r.add_argument("--tier", help="low | medium (default) | high | ultra")
+    r.add_argument("--use", help='a request naming provider/account/model/effort, e.g. "agy c neon 高", "cursor opus"')
+    r.add_argument("-a", "--agent", help="provider: codex, claude, agy, grok, cursor, openai-api, ...")
+    r.add_argument("-m", "--model", help="family (newest) or exact id")
+    r.add_argument("--account", help="account name/email (fuzzy; comma list)")
+    r.add_argument("--exact-model", action="store_true")
+    r.add_argument("-e", "--effort")
+    r.add_argument("--mode", default="write", choices=["read", "write", "full"])
+    r.add_argument("-C", "--cd", default=os.getcwd())
+    r.add_argument("-f", "--prompt-file")
+    r.add_argument("--add-dir", action="append")
+    r.add_argument("-i", "--image", action="append")
+    r.add_argument("--schema")
+    r.add_argument("--timeout", type=int, default=0)
+    r.add_argument("--quiet", action="store_true")
+    r.add_argument("--name")
+    r.add_argument("--exclude", help="comma list of providers / provider/account / models to skip")
+    r.add_argument("--user-asked", action="store_true", help="required for a named API run")
+    r.add_argument("--oneshot", action="store_true", help="APIs: one text answer, no tools")
+    r.add_argument("--file", action="append", help="one-shot API: attach a file's text")
+    r.add_argument("--out", help="also save the answer to this file")
+    r.set_defaults(fn=cmd_run)
+
+    sd = sub.add_parser("send", help="continue a conversation")
+    sd.add_argument("name")
+    sd.add_argument("prompt", nargs="*")
+    sd.add_argument("-f", "--prompt-file")
+    sd.add_argument("--file", action="append")
+    sd.add_argument("--mode", choices=["read", "write", "full"])
+    sd.add_argument("--timeout", type=int, default=1800)
+    sd.add_argument("--quiet", action="store_true")
+    sd.set_defaults(fn=cmd_send)
+
+    sh = sub.add_parser("show", help="read a conversation (every turn: request, steps, answer)")
+    sh.add_argument("name")
+    sh.set_defaults(fn=cmd_show)
+    w = sub.add_parser("watch", help="live progress of a run")
+    w.add_argument("name")
+    w.add_argument("-f", "--follow", action="store_true")
+    w.add_argument("-n", "--lines", type=int, default=20)
+    w.set_defaults(fn=cmd_watch)
+    ss = sub.add_parser("sessions", help="recent conversations")
+    ss.add_argument("--limit", type=int, default=20)
+    ss.set_defaults(fn=cmd_sessions)
+
+    rs = sub.add_parser("resolve", help="parse a request")
+    rs.add_argument("text", nargs="+")
+    rs.set_defaults(fn=cmd_resolve)
+    st = sub.add_parser("status", help="providers, accounts, quota, cooldowns, balances")
+    st.add_argument("provider", nargs="?")
+    st.add_argument("--quota", action="store_true", help="read quota where the platform has a free probe (cached)")
+    st.add_argument("--refresh", action="store_true", help="ignore the cache: check everything now")
+    st.set_defaults(fn=cmd_status)
+    m = sub.add_parser("models", help="model lists: own models and third-party models per platform")
+    m.add_argument("provider", nargs="?")
+    m.add_argument("--refresh", action="store_true")
+    m.set_defaults(fn=cmd_models)
+    rf = sub.add_parser("refresh", help="forget the status cache (all, or one provider's model list)")
+    rf.add_argument("provider", nargs="?")
+    rf.set_defaults(fn=cmd_refresh)
+    t = sub.add_parser("tiers", help="the routing table per tier")
+    t.set_defaults(fn=cmd_tiers)
+
+    ac = sub.add_parser("account", help="list | add | login | remove | order | priority | label | share")
+    ac.add_argument("action", choices=["list", "add", "login", "remove", "order", "priority", "label", "share"])
+    ac.add_argument("provider", nargs="?")
+    ac.add_argument("rest", nargs="*")
+    ac.set_defaults(fn=cmd_account)
+    k = sub.add_parser("key", help="store an API key (read from stdin)")
+    k.add_argument("api")
+    k.add_argument("account", nargs="?", default=MAIN)
+    k.add_argument("--base-url")
+    k.set_defaults(fn=cmd_key)
+    b = sub.add_parser("balance", help="state an API balance in USD")
+    b.add_argument("api")
+    b.add_argument("amount", type=float)
+    b.add_argument("--account")
+    b.set_defaults(fn=cmd_balance)
+    pz = sub.add_parser("pause", help="stop using a provider / provider/account / model until resumed")
+    pz.add_argument("targets", nargs="+")
+    pz.set_defaults(fn=cmd_pause, undo=False)
+    rz = sub.add_parser("resume", help="allow a paused target again")
+    rz.add_argument("targets", nargs="+")
+    rz.set_defaults(fn=cmd_pause, undo=True)
+    cl = sub.add_parser("clear", help="lift cooldowns / API blocks (it gets one try)")
+    cl.add_argument("targets", nargs="+")
+    cl.set_defaults(fn=cmd_clear)
+    mg = sub.add_parser("migrate", help="import the old ~/.claude/foreman setup")
+    mg.add_argument("--source", default="~/.claude/foreman")
+    mg.set_defaults(fn=cmd_migrate)
+
+    args, extra = ap.parse_known_args()
+    if extra:
+        if hasattr(args, "prompt") and not any(x.startswith("-") and x != "-" for x in extra):
+            args.prompt = (args.prompt or []) + extra
+        else:
+            ap.error(f"unrecognized arguments: {' '.join(extra)}")
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

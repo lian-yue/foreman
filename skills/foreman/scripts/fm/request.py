@@ -1,0 +1,188 @@
+"""Free text -> which provider, account(s), model family/version and effort; or "your own subagent".
+
+Rules:
+  - A platform's own models need no platform name: "sol" -> codex, "opus" -> claude, "neon" ->
+    agy, "grok" -> grok. A model another platform serves needs the platform: "cursor grok",
+    "agy opus". A vendor word works like its platform ("gemini opus" = agy opus).
+  - "api" means that vendor's API: "openai api", "anthropic api opus 高", "gemini api carbon".
+  - Accounts by name or email, fuzzy: "agy c", "agy gglianyue". All matches are usable.
+  - Self: when the request names the platform this tool is running inside ("claude opus" while in
+    Claude Code, "sol" while in Codex), or says "own subagent / 自己", the caller uses its own
+    subagent; foreman never starts its own host. Only the platform counts: "cursor opus" in Claude
+    Code is Cursor's Opus, a third-party run.
+"""
+import os
+import re
+
+from . import accounts, models, status
+from .providers import MAIN
+
+XHIGH_RE = re.compile(r"超高|极高|特高|最高|超强|extra[\s_-]*high|x[\s_-]?high|very[\s_-]*high|max(imum)?|ultra", re.I)
+HIGH_RE = re.compile(r"高|high", re.I)
+MEDIUM_RE = re.compile(r"中|低|medium|(?<![a-z])(med|low)(?![a-z])", re.I)   # low is never run: it becomes medium
+API_RE = re.compile(r"(?<![a-z])api(?![a-z])|接口", re.I)
+FAST_RE = re.compile(r"(?<![a-z])fast(?![a-z])|快速|极速", re.I)
+SELF_RE = re.compile(r"自己|本体|own\s*(sub)?agent|yourself|(?<![a-z])self(?![a-z])|subagent|子代理|子\s*agent", re.I)
+DEFAULT_ACCOUNT_RE = re.compile(r"默认账号|默认帐号|default\s*account")
+# Variables each host CLI sets for the commands it runs. They are inherited down the process tree
+# (codex started from Claude Code sees CLAUDECODE too), so the parent-process chain decides first.
+HOST_ENV = (("CURSOR_AGENT", "cursor"), ("ANTIGRAVITY_CONVERSATION_ID", "agy"), ("ANTIGRAVITY_LS_ADDRESS", "agy"),
+            ("CODEX_THREAD_ID", "codex"), ("CODEX_SANDBOX", "codex"), ("GROK_AGENT", "grok"), ("CLAUDECODE", "claude"))
+HOST_COMMAND_RE = (("cursor", re.compile(r"(^|/)cursor-agent\b|cursor-agent/")),
+                   ("agy", re.compile(r"(^|/)agy(\s|$)|antigravity", re.I)),
+                   ("codex", re.compile(r"(^|/)codex(\s|$)")),
+                   ("grok", re.compile(r"(^|/)grok(\s|$)")),
+                   ("claude", re.compile(r"(^|/)claude(\s|$)|claude-code|Claude\.app", re.I)))
+
+
+def _ancestor_host():
+    """The nearest ancestor process that is a known agent CLI (POSIX `ps`), or None."""
+    if os.name == "nt":
+        return None
+    import subprocess
+    pid = os.getppid()
+    for _ in range(25):
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=,command=", "-p", str(pid)], capture_output=True,
+                                 text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if not out:
+            return None
+        ppid, _, command = out.partition(" ")
+        exe = command.split()[0] if command.split() else ""
+        for name, pat in HOST_COMMAND_RE:
+            if pat.search(exe) or (name == "cursor" and pat.search(command)):
+                return name
+        if not ppid.strip().isdigit() or int(ppid) <= 1:
+            return None
+        pid = int(ppid)
+    return None
+
+
+def host_platform():
+    """The platform foreman is running inside: FOREMAN_HOST, else the nearest agent CLI among the
+    parent processes, else the host's own variables."""
+    if os.environ.get("FOREMAN_HOST"):
+        return os.environ["FOREMAN_HOST"]
+    return _ancestor_host() or next((p for var, p in HOST_ENV if os.environ.get(var)), None)
+
+
+def host_email(config, providers, host):
+    """The email the host is signed in as (desktop app or CLI alike): the host's own variable
+    when it sets one, else its main account's."""
+    email = os.environ.get("CLAUDE_CODE_USER_EMAIL") if host == "claude" else None
+    if not email and providers is None:
+        from .providers import all_providers
+        providers = all_providers(config)
+    if not email and host in providers:
+        p = providers[host]
+        email = (config.get("accounts", {}).get(host, {}).get(MAIN, {}) or {}).get("email") or p.identity(MAIN)
+    return (email or "").lower() or None
+
+
+def is_self(config, providers, provider_name, account, host=None):
+    """Whether this account of this platform is the host itself: the host platform and either its
+    main account or an account signed in as the same email. Self is never run through foreman."""
+    host = host if host is not None else host_platform()
+    if not host or provider_name != host:
+        return False
+    if account == MAIN:
+        return True
+    email = (config.get("accounts", {}).get(provider_name, {}).get(account, {}) or {}).get("email")
+    return bool(email) and email.lower() == host_email(config, providers, host)
+
+
+def native_platform(providers, vendor):
+    return next((p.name for p in providers.values() if p.kind == "cli" and p.vendor == vendor), None)
+
+
+def _family_vendors(providers):
+    """{family word: {vendor}} from the cached catalogs (stale is fine for reading words)."""
+    out = {}
+    for p in providers.values():
+        ids, _ = status.get(f"catalog|{p.name}", include_stale=True)
+        for mid in ids or []:
+            for fam in models.families_of(mid):
+                out.setdefault(fam, set()).add(models.vendor_of(mid, p.vendor))
+    return out
+
+
+def parse(text, config, providers):
+    raw, t = text, text.lower()
+    effort = None
+    if XHIGH_RE.search(t):
+        effort, t = "xhigh", XHIGH_RE.sub(" ", t)
+    elif HIGH_RE.search(t):
+        effort = "high"
+    elif MEDIUM_RE.search(t):
+        effort = "medium"
+    t = MEDIUM_RE.sub(" ", HIGH_RE.sub(" ", t))
+    t = re.sub(r"([a-z])(\d)", r"\1 \2", re.sub(r"(\d)([a-z])", r"\1 \2", t))
+    words = re.findall(r"[a-z0-9][a-z0-9._%+@-]*", t)
+    versions = [w for w in words if re.fullmatch(r"\d+(\.\d+)*", w)]
+    wants_api = bool(API_RE.search(raw))
+    host = host_platform()
+    spec = {"input": raw, "provider": None, "api": wants_api, "family": None, "version": versions[0] if versions else None,
+            "effort": effort, "fast": bool(FAST_RE.search(raw)), "accounts": [], "self": False, "host": host,
+            "error": None}
+
+    if SELF_RE.search(raw):
+        spec.update(self=True, provider=host)
+        return spec
+
+    platform_words = {a: p.name for p in providers.values() if p.kind == "cli" for a in p.aliases}
+    api_names = {a: p.name for p in providers.values() if p.kind == "api" for a in p.aliases}
+    fam_vendors = _family_vendors(providers)
+    used = set(versions)
+
+    # Words that name only a platform (codex, agy, cursor) choose it outright. Words that are a
+    # platform and a vendor at once (claude, grok) and vendor words (gpt, gemini) choose that
+    # vendor's own platform, unless a platform-only word is there ("cursor grok": Cursor's grok).
+    platform_only = [platform_words[w] for w in words if w in platform_words and w not in models.VENDOR_WORDS]
+    vendors = [models.VENDOR_WORDS[w] for w in words if w in models.VENDOR_WORDS]
+    used |= {w for w in words if w in platform_words and w not in models.VENDOR_WORDS}
+    fam_words = [w for w in words if w in fam_vendors and w not in used]
+    family = next((w for w in fam_words if w not in models.VENDOR_WORDS), fam_words[0] if fam_words else None)
+    used |= set(fam_words) | {w for w in words if w in models.VENDOR_WORDS}
+    family_vendor = None
+    if family:
+        fv = fam_vendors[family]
+        family_vendor = next(iter(fv)) if len(fv) == 1 else next((v for v in vendors if v in fv), sorted(fv)[0])
+
+    if wants_api:
+        named = [api_names[w] for w in words if w in api_names and w != "api"]
+        vendor = (vendors or [family_vendor])[0]
+        provider = named[0] if named else next((p.name for p in providers.values()
+                                                if p.kind == "api" and p.vendor == vendor), None)
+    elif platform_only:
+        provider = platform_only[0]
+    elif vendors:
+        provider = native_platform(providers, vendors[0])          # "gemini opus" = agy's opus
+    elif family_vendor:
+        provider = native_platform(providers, family_vendor)
+    else:
+        provider = None
+    spec["provider"] = provider
+    spec["family"] = family
+
+    # Accounts: remaining words that match an account of the provider (or of exactly one provider).
+    rest = [w for w in words if w not in used and w != "api"]
+    if provider and provider in providers:
+        if DEFAULT_ACCOUNT_RE.search(raw):
+            spec["accounts"] = [accounts.accounts(config, providers[provider])[0][0]]
+        else:
+            spec["accounts"] = accounts.match(config, providers[provider], rest)
+    elif rest:
+        hits = {p.name: accounts.match(config, p, rest) for p in providers.values()}
+        hits = {k: v for k, v in hits.items() if v and v != [MAIN]}
+        if len(hits) == 1:
+            spec["provider"], spec["accounts"] = next(iter(hits.items()))
+    if provider and not wants_api and provider == host:
+        # The host's platform: self unless the request names another account of it.
+        others = [a for a in spec["accounts"] if not is_self(config, providers, provider, a, host)]
+        if others:
+            spec["accounts"] = others
+        else:
+            spec["self"], spec["accounts"] = True, []
+    return spec

@@ -1,0 +1,145 @@
+"""foreman's decision logic without running any agent: model ids, requests, the TTL rule, error
+reading and balanced routing. Run: python3 -m unittest discover -s pkg/foreman/tests"""
+import os
+import sys
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+
+_HOME = tempfile.mkdtemp(prefix="foreman-test-")
+os.environ["FOREMAN_HOME"] = _HOME          # before fm.store is imported: nothing real is touched
+os.environ["FOREMAN_HOST"] = "claude"
+os.environ["CLAUDE_CODE_USER_EMAIL"] = "me@example.com"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "foreman" / "scripts"))
+
+from fm import errors, models, request, routing, status, store  # noqa: E402
+from fm.providers import all_providers  # noqa: E402
+
+AGY = ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-4-carbon-medium",
+       "gemini-4-carbon-high", "claude-opus-5-5-medium", "claude-opus-5-5-high", "gemini-3.8-flash-high"]
+CURSOR = ["grok-4.7-high", "grok-4.7-xhigh", "grok-4.7-high-fast", "claude-fable-5-1-high",
+          "claude-fable-5-1-thinking-high", "claude-opus-5-5-xhigh", "composer-2"]
+CODEX = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra"]
+GROK = ["grok-4.7", "grok-4.6", "grok-4.7-build-fast"]
+
+
+class Models(unittest.TestCase):
+    def test_vendor_and_family(self):
+        self.assertEqual(models.vendor_of("claude-opus-5-5-high", "google"), "anthropic")
+        self.assertEqual(models.vendor_of("composer-2", "cursor"), "cursor")
+        self.assertEqual(models.families_of("gpt-6.2-sol"), {"sol"})
+        self.assertEqual(models.families_of("grok-4.7"), {"grok"})
+        self.assertEqual(models.version_of("claude-opus-5-5"), "5.5")
+
+    def test_newest_and_pinned(self):
+        self.assertEqual(models.resolve(CODEX, "sol")[0], "gpt-6.2-sol")
+        self.assertEqual(models.resolve(CODEX, "sol", "6.1")[0], "gpt-6.1-sol")
+        self.assertEqual(models.resolve(GROK, "grok")[0], "grok-4.7")
+        self.assertEqual(models.resolve(GROK, "grok", fast=True)[0], "grok-4.7-build-fast")
+
+    def test_baked_effort_steps_down(self):
+        self.assertEqual(models.resolve(AGY, "carbon", effort="xhigh"), ("gemini-4-carbon-high", "high"))
+        self.assertEqual(models.resolve(AGY, "neon", effort="xhigh"), ("gemini-4-neon-xhigh", "xhigh"))
+        self.assertEqual(models.resolve(AGY, "opus", effort="xhigh")[0], "claude-opus-5-5-high")
+
+    def test_cursor_prefers_thinking_never_fast(self):
+        self.assertEqual(models.resolve(CURSOR, "fable", effort="high")[0], "claude-fable-5-1-thinking-high")
+        self.assertEqual(models.resolve(CURSOR, "grok", effort="high")[0], "grok-4.7-high")
+
+    def test_unknown_family_lists_what_exists(self):
+        with self.assertRaises(LookupError):
+            models.resolve(CODEX, "nonesuch")
+
+
+class TtlRule(unittest.TestCase):
+    def test_expiry_is_ttl_or_reset_plus_minute(self):
+        config = {"cache_ttl_minutes": 60}
+        soon = store.now() + timedelta(minutes=10)
+        far = store.now() + timedelta(days=3)
+        self.assertAlmostEqual((status.expiry(config, [soon]) - soon).total_seconds(), 60, delta=2)
+        self.assertAlmostEqual((status.expiry(config, [far]) - store.now()).total_seconds(), 3600, delta=2)
+        self.assertAlmostEqual((status.expiry(config) - store.now()).total_seconds(), 3600, delta=2)
+
+    def test_cooldown_far_reset_is_checked_within_ttl(self):
+        config = {"cache_ttl_minutes": 60}
+        status.set_cooldown(config, "agy/x", "pool:gemini", store.now() + timedelta(days=3), "test")
+        (scope, value, due), = status.cooldowns("agy/x")
+        self.assertEqual(scope, "pool:gemini")
+        self.assertFalse(due)
+        status.clear_cooldowns("agy/x")
+        self.assertEqual(status.cooldowns("agy/x"), [])
+
+
+class Errors(unittest.TestCase):
+    def test_classify_and_reset(self):
+        self.assertEqual(errors.classify("You have exhausted your quota"), "quota")
+        self.assertEqual(errors.classify("429 Too Many Requests, retry after 12s"), "rate")
+        self.assertEqual(errors.retry_after("429 Too Many Requests, retry after 12s"), 12.0)
+        self.assertIsNotNone(errors.parse_reset("usage limit reached, try again in 2h 15m"))
+        self.assertIsNone(errors.parse_reset("Quota resets at 2099-12-03T07:54:16Z"))   # > 35 days: ignored
+
+
+class Requests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.config = store.load_config()
+        cls.config["accounts"] = {"agy": {"c": {"priority": 2, "email": "gglianyue@gmail.com"},
+                                          "d": {"priority": 2, "email": "other@gmail.com"}},
+                                  "claude": {"work": {"email": "work@example.com"},
+                                             "mine": {"email": "me@example.com"}}}
+        cls.providers = all_providers(cls.config)
+        for name, ids in (("agy", AGY), ("cursor", CURSOR), ("codex", CODEX), ("grok", GROK),
+                          ("claude", ["opus", "sonnet", "fable"])):
+            status.put(f"catalog|{name}", ids, cls.config)
+
+    def parse(self, text):
+        return request.parse(text, self.config, self.providers)
+
+    def test_own_models_need_no_platform(self):
+        self.assertEqual(self.parse("neon 高")["provider"], "agy")
+        self.assertEqual(self.parse("sol 超高")["provider"], "codex")
+        self.assertEqual(self.parse("sol 超高")["effort"], "xhigh")
+        self.assertEqual(self.parse("grok")["provider"], "grok")
+
+    def test_third_party_needs_platform(self):
+        s = self.parse("cursor grok")
+        self.assertEqual((s["provider"], s["family"]), ("cursor", "grok"))
+        s = self.parse("agy opus")
+        self.assertEqual((s["provider"], s["family"]), ("agy", "opus"))
+        self.assertEqual(self.parse("gemini opus")["provider"], "agy")
+
+    def test_self(self):
+        self.assertTrue(self.parse("opus 高")["self"])
+        self.assertTrue(self.parse("用自己 subagent")["self"])
+        self.assertFalse(self.parse("cursor opus")["self"])
+
+    def test_host_account_is_self_other_account_is_not(self):
+        self.assertTrue(self.parse("claude opus")["self"])            # main: the host itself
+        self.assertTrue(self.parse("claude mine opus")["self"])       # same email as the host
+        s = self.parse("claude work opus")
+        self.assertFalse(s["self"])
+        self.assertEqual((s["provider"], s["accounts"]), ("claude", ["work"]))
+
+    def test_accounts_fuzzy(self):
+        self.assertEqual(self.parse("agy c")["accounts"], ["c"])
+        self.assertEqual(self.parse("agy gglianyue")["accounts"], ["c"])
+        self.assertEqual(self.parse("agy gglianyue@gmail.com")["accounts"], ["c"])
+        self.assertEqual(sorted(self.parse("agy gmail.com")["accounts"]), ["c", "d"])
+
+    def test_api(self):
+        s = self.parse("anthropic api opus 高")
+        self.assertEqual((s["provider"], s["family"]), ("anthropic-api", "opus"))
+        self.assertEqual(self.parse("gemini api carbon 中")["provider"], "gemini-api")
+
+    def test_equal_priority_balances_per_task(self):
+        cands = [c for c in routing.tier_candidates(self.config, self.providers, "medium")
+                 if c.provider.name == "agy" and c.model == "neon"]
+        first = routing.order(self.config, {}, cands)
+        self.assertEqual([c.account for c in first[1]], ["c", "d"])     # same rank shares work
+        state = {"assigned": {"agy/c:neon": store.stamp(store.now())}}
+        self.assertEqual(routing.order(self.config, state, cands)[1][0].account, "d")
+
+
+if __name__ == "__main__":
+    unittest.main()

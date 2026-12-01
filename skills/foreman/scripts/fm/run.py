@@ -1,0 +1,468 @@
+"""Running a task: try candidates in routing order until one takes it, then one clean report.
+
+Per candidate: resolve the model, check it is usable, run it (a CLI agent, or a one-shot API
+call), and read the outcome. Out of quota -> cooldown (reset + 1 min when known) and the next
+candidate; rate limited (429 with a short wait) -> wait and retry the same one; signed out -> the
+next candidate. Every turn of a named conversation is kept as a readable transcript (what was
+asked, what the agent said and did, its answer), so a conversation can be read like a subagent's.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import timedelta
+from pathlib import Path
+
+from . import apis, catalog, errors, routing, status, store
+from .backends import BACKENDS, ProgressLog, Result, one_line
+from .gitdiff import changed_paths, git_snapshot
+from .providers import AUTH_RE
+from .request import host_platform, is_self
+
+EXIT_OK, EXIT_FAILED, EXIT_NONE, EXIT_QUOTA, EXIT_AUTH, EXIT_NOT_ASKED, EXIT_SELF = 0, 1, 3, 4, 5, 6, 7
+
+
+class Outcome:
+    def __init__(self, kind, cand=None, model=None, effort=None, res=None, run_dir=None, elapsed=0.0,
+                 detail="", cost=None, changed=(), stderr=""):
+        self.kind = kind            # ok | failed | timeout | quota | rate | auth | setup
+        self.cand, self.model, self.effort, self.res = cand, model, effort, res or Result()
+        self.run_dir, self.elapsed, self.detail, self.cost = run_dir, elapsed, detail, cost
+        self.changed, self.stderr = list(changed), stderr
+
+
+# ---------------------------------------------------------------- sessions and transcripts
+
+def load_sessions():
+    return store.read_json(store.SESSIONS_FILE, {})
+
+
+def note_session(name, **fields):
+    def change(s):
+        rec = s.setdefault(name, {"created": store.stamp(store.now()), "turns": 0})
+        rec.update({k: v for k, v in fields.items() if v is not None})
+        rec["last"] = store.stamp(store.now())
+        if len(s) > 300:                       # keep the registry small: most recent 300
+            for old in sorted(s, key=lambda n: s[n]["last"])[:-300]:
+                s.pop(old)
+    store.update_json(store.SESSIONS_FILE, change)
+
+
+def unique_name(prefix):
+    taken = load_sessions()
+    while True:
+        name = f"{prefix}-{os.urandom(3).hex()}"
+        if name not in taken:
+            return name
+
+
+def session_dir(name):
+    return store.RUNS_DIR / name
+
+
+def new_turn_dir(name):
+    """runs/<conversation>/<turn time>: one folder per turn, never shared by parallel runs."""
+    base = session_dir(name)
+    base.mkdir(parents=True, exist_ok=True)
+    while True:
+        d = base / f"{store.now():%Y%m%d-%H%M%S-%f}"
+        try:
+            d.mkdir()
+            return d
+        except FileExistsError:
+            time.sleep(0.001)
+
+
+def append_transcript(name, out, prompt, mode):
+    """Add one turn to runs/<name>/transcript.md: the request, the agent's steps, its answer."""
+    c, res = out.cand, out.res
+    steps = ""
+    progress = out.run_dir / "progress.log" if out.run_dir else None
+    if progress and progress.exists():
+        steps = progress.read_text(errors="replace").strip()
+    turn = load_sessions().get(name, {}).get("turns", 0)
+    lines = [f"\n## Turn {turn} · {store.now():%Y-%m-%d %H:%M} · {c.provider.name}/{c.account} · "
+             f"{out.model} · {out.effort} · {mode} · {out.kind} ({out.elapsed:.0f}s)\n",
+             "### Request\n", prompt.strip(), ""]
+    if steps:
+        lines += ["### Steps\n", "```", steps, "```", ""]
+    if out.changed:
+        lines += ["### Files changed\n"] + [f"- {x}" for x in out.changed[:100]] + [""]
+    lines += ["### Answer\n", (res.final or "(no answer)").strip(), ""]
+    path = session_dir(name) / "transcript.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        if f.tell() == 0:
+            f.write(f"# {name}\n")
+        f.write("\n".join(lines) + "\n")
+
+
+# ---------------------------------------------------------------- live output
+
+class LiveEcho:
+    """Copy a run's progress.log to stderr as it grows, so the caller's terminal (or an agent
+    host's command panel) shows the steps live: tools run, what the agent says, errors."""
+
+    def __init__(self, run_dir, enabled):
+        self.path, self.enabled, self.offset = run_dir / "progress.log", enabled, 0
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+
+    def __enter__(self):
+        if self.enabled:
+            self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self.enabled:
+            self.stop_event.set()
+            self.thread.join(timeout=5)
+
+    def _loop(self):
+        while True:
+            stopping = self.stop_event.wait(1)
+            try:
+                if self.path.exists():
+                    with open(self.path, errors="replace") as f:
+                        f.seek(self.offset)
+                        chunk = f.read()
+                        self.offset = f.tell()
+                    if chunk:
+                        sys.stderr.write(chunk)
+                        sys.stderr.flush()
+            except OSError:
+                pass
+            if stopping:
+                return
+
+
+# ---------------------------------------------------------------- process control
+
+def _descendants(pid):
+    code, out, _ = _quiet(["ps", "-A", "-o", "pid=,ppid="])
+    children = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found, stack = [], [pid]
+    while stack:
+        for c in children.get(stack.pop(), []):
+            found.append(c)
+            stack.append(c)
+    return found
+
+
+def _quiet(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout, r.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def kill_tree(proc):
+    """Stop the agent and every command it started (they may leave its process group)."""
+    if os.name == "nt":
+        _quiet(["taskkill", "/T", "/F", "/PID", str(proc.pid)])
+        return
+    pids = _descendants(proc.pid)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in pids + [proc.pid]:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+        pids = [p for p in pids if _alive(p)]
+        if proc.poll() is not None and not pids:
+            return
+
+
+def is_running(rec):
+    return bool(rec.get("running") and rec.get("pid") and _alive(rec["pid"]))
+
+
+# ---------------------------------------------------------------- one candidate
+
+def run_cli(config, job, cand, model, effort, name, prompt):
+    """An agent run on a CLI (a platform account, or an API key on its vendor's CLI)."""
+    p = cand.provider
+    job.effort, job.child_env, job.api_base_url = effort, None, None
+    try:
+        if p.kind == "api":
+            job.child_env = apis.agent_env(p, cand.account, store.HOMES_DIR / p.name / cand.account)
+            if p.api_kind == "openai":
+                job.api_base_url = p.base_url(cand.account) or "https://api.openai.com/v1"
+            bal = apis.balance(store.load_state(), p.name, cand.account)
+            job.budget_cap = max(0.01, bal[2] - float(config.get("budget_reserve_usd", 5))) if bal else None
+        else:
+            job.child_env = p.env(cand.account)
+        run_dir = new_turn_dir(name)
+        (run_dir / "prompt.md").write_text(prompt)
+        build, parse = BACKENDS[p.backend]
+        cmd, stdin_text = build(job, model, run_dir, prompt)
+    except RuntimeError as e:
+        return Outcome("setup", cand, model, effort, detail=str(e))
+    (run_dir / "command.json").write_text(json.dumps({"cmd": [c if len(c) < 400 else c[:400] + "…" for c in cmd],
+                                                       "cwd": job.cd}, indent=2, ensure_ascii=False))
+    known = getattr(job, "preset_session", None) or (job.resume if job.resume not in (None, "last") else None)
+    note_session(name, provider=p.name, account=cand.account, model=model, effort=effort, mode=job.mode, cd=job.cd,
+                 run_dir=str(run_dir), pid=os.getpid(), running=True, session=known)
+    progress = ProgressLog(run_dir, p.backend, lambda s: note_session(name, session=s),
+                           f"started {cand.label()} -> {model} / {effort} / {job.mode}")
+    progress.start()
+    echo = LiveEcho(run_dir, not job.quiet).__enter__()
+    before, start, timed_out = git_snapshot(job.cd), time.time(), False
+    popen_extra = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    with open(run_dir / "stdout.log", "w") as out, open(run_dir / "stderr.log", "w") as err:
+        proc = subprocess.Popen(cmd, cwd=job.cd, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL,
+                                stdout=out, stderr=err, text=True, env=job.child_env, **popen_extra)
+        try:
+            proc.communicate(input=stdin_text, timeout=job.timeout or None)
+        except subprocess.TimeoutExpired:
+            kill_tree(proc)
+            timed_out = True
+        except KeyboardInterrupt:
+            kill_tree(proc)
+            raise
+    elapsed = time.time() - start
+    progress.stop()
+    echo.__exit__()
+    after = git_snapshot(job.cd)
+    res = Result()
+    parse(run_dir, res)
+    if res.saw_work and not res.session:
+        res.session = known
+    if res.incomplete and not timed_out:
+        res.errors.append("the agent's output stream ended before its final event")
+    if res.plain_output and proc.returncode != 0:
+        res.errors.append(res.plain_output[-800:])
+    stderr_text = (run_dir / "stderr.log").read_text(errors="replace")
+    ok = proc.returncode == 0 and not timed_out and not res.errors and bool(res.final)
+    changed = changed_paths(before, after) if before is not None and after is not None else []
+    if res.files and not changed:
+        changed = sorted(set(res.files))
+    kind = "ok" if ok else ("timeout" if timed_out else "failed")
+    detail = ""
+    if not ok and not timed_out:
+        blob = "\n".join(res.errors) + "\n" + stderr_text[-4000:]   # the error channel only
+        kind = errors.classify(blob) or ("auth" if AUTH_RE.search(blob) else "failed")
+        detail = one_line(blob.strip(), 600)
+    cost = res.cost if res.cost is not None else (apis.estimate_cost(config, model, res.tokens)
+                                                  if p.kind == "api" and res.tokens else None)
+    note_session(name, running=False, session=res.session)
+    return Outcome(kind, cand, model, effort, res, run_dir, elapsed, detail, cost, changed, stderr_text)
+
+
+def run_oneshot(config, job, cand, model, effort, name, prompt):
+    """A one-shot API call: no tools, no file edits; attached files go into the prompt; a
+    follow-up carries the conversation's earlier exchanges as text."""
+    p = cand.provider
+    for f in job.files or []:
+        path = Path(f).expanduser()
+        prompt += f"\n\n--- file: {path} ---\n{path.read_text(errors='replace')}"
+    history = load_sessions().get(name, {}).get("history", []) if job.resume else []
+    full = prompt
+    if history:
+        earlier = "\n\n".join(f"### Earlier request {i}\n{h['q']}\n\n### Your earlier answer {i}\n{h['a']}"
+                              for i, h in enumerate(history, 1))
+        full = f"{earlier}\n\n### Follow-up request\n{prompt}"
+    run_dir = new_turn_dir(name)
+    (run_dir / "prompt.md").write_text(full)
+    progress = run_dir / "progress.log"
+    with open(progress, "a") as f:
+        f.write(f"[{store.now():%H:%M:%S}] started {cand.label()} -> {model} / {effort} / API call (no tools)\n")
+    note_session(name, provider=p.name, account=cand.account, model=model, effort=effort, mode="oneshot",
+                 cd=job.cd, run_dir=str(run_dir), pid=os.getpid(), running=True)
+    payload = {"action": "call", "model": model, "effort": effort, "prompt": full,
+               "schema": json.loads(Path(job.schema).read_text()) if job.schema else None,
+               "progress_file": str(progress), "rate_wait_max": config.get("rate_limit_wait_max_seconds", 60)}
+    start = time.time()
+    with LiveEcho(run_dir, not job.quiet):
+        try:
+            r = apis.call(p, cand.account, payload, timeout=job.timeout or None)
+        except subprocess.TimeoutExpired:
+            r = {"ok": False, "error_type": "timeout", "error": f"no answer within {job.timeout}s"}
+        except RuntimeError as e:
+            r = {"ok": False, "error_type": "setup", "error": str(e)}
+    elapsed = time.time() - start
+    with open(progress, "a") as f:
+        f.write(f"[{store.now():%H:%M:%S}] " + ("done" if r.get("ok") else f"error: {one_line(r.get('error'), 300)}") + "\n")
+    (run_dir / "result.json").write_text(json.dumps(r, indent=2, ensure_ascii=False))
+    res = Result()
+    res.final, res.usage, res.tokens = r.get("text", ""), r.get("usage", ""), r.get("tokens")
+    if not r.get("ok"):
+        res.errors.append(str(r.get("error")))
+    kind = "ok" if r.get("ok") else ("quota" if r.get("quota") else ("rate" if r.get("error_type") == "rate"
+                                     else ("auth" if r.get("error_type") == "auth" else
+                                           ("timeout" if r.get("error_type") == "timeout" else
+                                            ("setup" if r.get("error_type") == "setup" else "failed")))))
+    cost = apis.estimate_cost(config, r.get("model") or model, r.get("tokens")) if r.get("tokens") else None
+    note_session(name, running=False, history=history + [{"q": prompt, "a": res.final}] if r.get("ok") else None)
+    return Outcome(kind, cand, r.get("model") or model, effort, res, run_dir, elapsed,
+                   one_line(r.get("error") or "", 600), cost)
+
+
+def attempt(config, job, cand, model, effort, name, prompt):
+    """Run one candidate; a rate limit with a short wait is waited out and retried (twice at most)."""
+    for _ in range(3):
+        if cand.provider.kind == "api" and job.oneshot:
+            out = run_oneshot(config, job, cand, model, effort, name, prompt)
+        else:
+            out = run_cli(config, job, cand, model, effort, name, prompt)
+        if out.kind != "rate":
+            break
+        wait = errors.retry_after(out.detail)
+        if wait is None or wait > float(config.get("rate_limit_wait_max_seconds", 60)):
+            out.kind = "quota"                 # no short wait offered: treat as out of quota
+            break
+        time.sleep(wait + 1)
+    return out
+
+
+def after_quota(config, out):
+    """Start the cooldown for a candidate that ran out: the probe's empty buckets when the platform
+    has a free probe, else the reset time in the error (+1 min), else the default hours."""
+    c = out.cand
+    if c.provider.kind == "api":
+        store.update_state(lambda st: st.setdefault("api_blocked", {}).__setitem__(
+            c.key, {"at": store.stamp(store.now()), "reason": out.detail[:200]}))
+        return f"{c.key} blocked until the user asks for it again (or states a new balance)"
+    if routing.check_quota(config, c) is not None and status.cooldowns(c.key):
+        cds = status.cooldowns(c.key)
+        return "; ".join(f"{c.key} {s} cooling down until {v['until'][5:16].replace('T', ' ')}" for s, v, _ in cds)
+    reset = errors.parse_reset(out.detail + "\n" + out.stderr[-2000:])
+    if reset and reset > store.now():
+        until, how = reset + status.RESET_GRACE, "reset time + 1 min"
+    else:
+        until, how = store.now() + timedelta(hours=float(config.get("quota_cooldown_hours", 24))), "no reset time given"
+    status.set_cooldown(config, c.key, "all", until, f"quota; {how}")
+    return f"{c.key} cooling down until {until:%m-%d %H:%M} ({how}); checked again within the TTL"
+
+
+# ---------------------------------------------------------------- the task
+
+def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
+    """Try candidates rank by rank (balanced within a rank) until one takes the task."""
+    state = store.load_state()
+    tried, host = [], host_platform()
+    for group in routing.order(config, state, cands):
+        for cand in group:
+            if cand.provider.kind == "cli" and is_self(config, None, cand.provider.name, cand.account, host):
+                tried.append(f"{cand.label()}: this is you (the host and its account); use your own subagent for it")
+                continue
+            try:
+                model, effort = catalog.pick(config, cand.provider, cand.model, cand.version, cand.effort,
+                                             cand.fast, cand.exact)
+            except (LookupError, RuntimeError) as e:
+                tried.append(f"{cand.label()}: {one_line(e, 160)}")
+                continue
+            why = None if follow_up else routing.unavailable(config, state, cand, model)
+            if why:
+                tried.append(f"{cand.label()}: {why}")
+                continue
+            if not follow_up:
+                routing.note_assigned(cand)
+            out = attempt(config, job, cand, model, effort, name, prompt)
+            if out.cost:
+                apis.record_spend(cand.provider.name, cand.account, out.cost)
+            if out.kind in ("quota", "auth", "setup") and not follow_up:
+                if out.kind == "quota":
+                    note = after_quota(config, out)
+                else:
+                    if out.kind == "auth":
+                        status.put(f"login|{cand.key}", False, config)
+                    note = out.detail
+                tried.append(f"{cand.label()}: {out.kind} -> {one_line(note, 200)}")
+                state = store.load_state()
+                continue
+            if out.kind == "quota":
+                after_quota(config, out)
+            note_session(name, turns=load_sessions().get(name, {}).get("turns", 0) + 1)
+            append_transcript(name, out, prompt, "oneshot" if job.oneshot and cand.provider.kind == "api" else job.mode)
+            return out, tried
+    return None, tried
+
+
+def exit_code(out):
+    if out is None:
+        return EXIT_NONE
+    return {"ok": EXIT_OK, "quota": EXIT_QUOTA, "auth": EXIT_AUTH}.get(out.kind, EXIT_FAILED)
+
+
+def report(out, tried, name, job, state):
+    """The one report a caller reads, like a subagent's reply."""
+    if out is None:
+        print("## foreman: no candidate could take this task")
+        for t in tried:
+            print(f"- {t}")
+        print("\nUse your own subagent for it (or free one of the above).")
+        return
+    c, res = out.cand, out.res
+    if job.quiet:
+        print(res.final)
+        return
+    status_word = {"ok": "ok", "timeout": "timed out", "quota": "QUOTA EXHAUSTED", "auth": "not signed in"}.get(out.kind, out.kind)
+    print(f"## {c.provider.name} report ({status_word}, {out.elapsed:.0f}s)")
+    if tried:
+        print("- skipped: " + " | ".join(tried))
+    print(f"- ran on: {c.provider.name} / account {c.account} / model {out.model} / effort {out.effort}"
+          + (" / API call" if job.oneshot and c.provider.kind == "api" else f" / mode {job.mode}"))
+    print(f"- name: {name}  (continue: foreman send {name} · conversation: foreman show {name})")
+    print(f"- folder: {job.cd}")
+    if out.res.usage:
+        print(f"- usage: {out.res.usage}" + (f", cost ~${out.cost:.4f}" if out.cost else ""))
+    if c.provider.kind == "api":
+        bal = apis.balance(store.load_state(), c.provider.name, c.account)
+        if bal:
+            print(f"- balance: ~${bal[2]:.2f} left of ${bal[0]:.2f} stated (spent ~${bal[1]:.2f})")
+    for n in c.notes:
+        print(f"- note: {n}")
+    if out.changed:
+        print(f"\n### Files changed ({len(out.changed)})")
+        for x in out.changed[:50]:
+            print(f"- {x}")
+    if res.commands:
+        print(f"\n### Commands run ({len(res.commands)})")
+        for cmd, code in res.commands[-15:]:
+            print(f"- [{'-' if code is None else code}] {cmd.replace(chr(10), ' ')[:160]}")
+    errs = list(dict.fromkeys(res.errors))
+    if errs and out.kind != "ok":
+        print("\n### Errors")
+        for e in errs[-5:]:
+            print(f"- {e}")
+    print("\n### Answer" + (" (partial: timed out)" if out.kind == "timeout" else ""))
+    print(res.final or "(no answer)")
+
+
+def read_prompt(prompt_words, prompt_file):
+    parts = []
+    if prompt_file:
+        parts.append(Path(prompt_file).read_text())
+    words = [w for w in (prompt_words or []) if w != "-"]
+    if words:
+        parts.append(" ".join(words))
+    if ("-" in (prompt_words or []) or not parts) and not sys.stdin.isatty():
+        if os.name == "nt":
+            parts.append(sys.stdin.read())
+        else:
+            import select
+            ready, _, _ = select.select([sys.stdin], [], [], 30)   # a caller's stdin may never close
+            if ready:
+                parts.append(sys.stdin.read())
+    return "\n\n".join(p.strip() for p in parts if p and p.strip())
