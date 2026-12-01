@@ -104,18 +104,18 @@ def agent_env(api, account, home):
     os.chmod(home, 0o700)
     base = api.base_url(account)
     if api.api_kind == "gemini":
-        # The Gemini CLI keeps settings and sessions in $HOME/.gemini; its --sandbox keeps sessions in
-        # $HOME/.cache/.gemini, so both point at one folder and a session resumes in any mode.
-        shared = home / ".cache" / ".gemini" / "tmp"
-        shared.mkdir(parents=True, exist_ok=True)
-        link = home / ".gemini" / "tmp"
-        link.parent.mkdir(parents=True, exist_ok=True)
-        if not link.is_symlink() and not link.exists():
-            try:
-                link.symlink_to(shared, target_is_directory=True)
-            except OSError:                       # Windows without symlink rights: sessions resume
-                link.mkdir(parents=True, exist_ok=True)   # only in the mode they started in
-        env.update(HOME=str(home), TERM="dumb", GEMINI_API_KEY=key, NO_COLOR="1")
+        # agy on the key: a HOME of its own (nothing of the user's agy sign-in), agy's settings
+        # switched to the Gemini API provider; GEMINI_API_KEY carries the key.
+        from .providers import home_env, isolated_home
+        isolated_home(home, {".gemini": ((), {"antigravity-cli": ((), None)})}, ("antigravity", "gemini"))
+        settings = home / ".gemini" / "antigravity-cli" / "settings.json"
+        data = store.read_json(settings, {})
+        if data.get("modelProvider") != "gemini":
+            data["modelProvider"] = "gemini"
+            store.write_atomic(settings, json.dumps(data, indent=1))
+        env = {k: v for k, v in home_env(home).items()
+               if not (k.startswith(("ANTHROPIC_", "OPENAI_", "CODEX_", "GOOGLE_")) or k == "CLAUDECODE")}
+        env["GEMINI_API_KEY"] = key
         if base:
             env["GOOGLE_GEMINI_BASE_URL"] = base
     elif api.api_kind == "anthropic":

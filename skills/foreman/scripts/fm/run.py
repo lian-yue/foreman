@@ -228,6 +228,9 @@ def run_cli(config, job, cand, model, effort, name, prompt):
             job.budget_cap = max(0.01, bal[2] - float(config.get("budget_reserve_usd", 5))) if bal else None
         else:
             job.child_env = p.env(cand.account)
+        if p.kind == "api" and p.backend == "agy":
+            model, effort = catalog.agy_on_key(config, p, job.child_env, model, effort)
+            job.effort = effort
         run_dir = new_turn_dir(name)
         (run_dir / "prompt.md").write_text(prompt)
         build, parse = BACKENDS[p.backend]

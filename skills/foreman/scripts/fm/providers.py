@@ -407,11 +407,11 @@ class Cursor(Provider):
 
 
 class Agy(Provider):
-    name, vendor, binary, backend, aliases = "agy", "google", "agy", "agy", ("agy", "antigravity")
+    name, vendor, binary, backend, aliases = "agy", "google", "agy", "agy", ("agy", "antigravity", "gemini-cli")
     APP_WORDS = ("antigravity", "gemini")
     free_probe = True
-    # ~/.gemini: settings, MCP servers, skills and plugins only; the Gemini CLI's and the app's
-    # sign-ins, agy's token, conversations, project ids and installation ids stay the account's own.
+    # ~/.gemini: settings, MCP servers, skills and plugins only; other sign-ins kept there, agy's
+    # token, conversations, project ids and installation ids stay the account's own.
     GEMINI_SHARED = ("settings.json", "trustedFolders.json", "GEMINI.md", "skills", "extensions")
     CONFIG_SHARED = ("mcp_config.json", "plugins")
     CLI_SHARED = ("settings.json", "skills", "plugins")
@@ -510,7 +510,7 @@ class Api:
         self.api_kind = self.settings["kind"]
         self.aliases = (name, name.removesuffix("-api"))
         # Agent runs use the vendor's CLI on the key; one-shot calls go straight to the API.
-        self.backend = {"openai": "codex", "anthropic": "claude", "gemini": "geminicli"}[self.api_kind]
+        self.backend = {"openai": "codex", "anthropic": "claude", "gemini": "agy"}[self.api_kind]
 
     def key(self, account):
         return (store.read_json(store.KEYS_FILE, {}).get(self.name) or {}).get(account)

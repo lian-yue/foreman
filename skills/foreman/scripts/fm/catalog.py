@@ -3,7 +3,9 @@
 A list is read from the platform at most once per TTL; a model named but not in the cached list
 refreshes it once (a new version may have come out). `foreman refresh` drops the cache.
 """
-from . import accounts, apis, models, status, store
+import re
+
+from . import accounts, apis, models, providers, status, store
 
 
 def catalog(config, provider, fresh=False):
@@ -46,6 +48,21 @@ def _note_newer(provider, ids):
                 {"provider": provider.name, "family": f, "was": a, "now": b, "at": store.stamp(store.now())}
                 for f, (a, b) in changed.items())
     store.update_state(change)
+
+
+def agy_on_key(config, api, env, model, effort):
+    """A Gemini API model as agy names it when agy runs on the key (effort in the id, stepping down
+    where the model has no such effort): the API's gemini-4-neon at high -> gemini-4-neon-high."""
+    key = f"catalog|{api.name}:agy"
+    ids = status.get(key)
+    if ids is None:
+        code, out, err = providers.run_quiet(["agy", "models"], env=env, timeout=90)
+        ids = [m.group(1) for m in re.finditer(r"^(\S+)\t", out, re.M)]
+        if code or not ids:
+            raise RuntimeError(f"agy on the {api.name} key lists no models: {(out + err).strip()[:200]}")
+        ids = status.put(key, ids, config)
+    family = sorted(models.families_of(model))[0]
+    return models.resolve(ids, family, models.version_of(model), effort)
 
 
 def pick(config, provider, family, version=None, effort=None, fast=False, exact=False):
