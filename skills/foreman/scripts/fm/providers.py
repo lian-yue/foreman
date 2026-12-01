@@ -181,6 +181,7 @@ class Provider:
     def __init__(self, config):
         self.config = config
         self.settings = config["platforms"].get(self.name, {})
+        self.enabled = bool(self.settings.get("enabled", True))
 
     # ---- accounts
     def shares(self, account):
@@ -504,6 +505,7 @@ class Api:
         self.vendor = self.settings["vendor"]
         self.api_kind = self.settings["kind"]
         self.aliases = (name, name.removesuffix("-api"))
+        self.enabled = bool(self.settings.get("enabled", True))
         # Agent runs use the vendor's CLI on the key; one-shot calls go straight to the API.
         self.backend = {"openai": "codex", "anthropic": "claude", "gemini": "agy"}[self.api_kind]
 
@@ -531,10 +533,10 @@ class Api:
 
 
 def all_providers(config):
+    """Every platform (turned-off ones too, so a request naming one gets a clear answer) and API."""
     out = {}
     for cls in PLATFORMS:
-        if config["platforms"].get(cls.name, {}).get("enabled", True):
-            out[cls.name] = cls(config)
+        out[cls.name] = cls(config)
     for name in config.get("apis", {}):
         out[name] = Api(config, name)
     return out

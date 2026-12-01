@@ -6,6 +6,8 @@ foreman 让编码智能体像派活给自己的 subagent 一样，把任务交�
 
 支持的平台：Codex、Claude Code、Google Antigravity（agy）、Grok Build、Cursor，以及 OpenAI / Anthropic / Gemini / xAI API 和任意兼容 OpenAI 的接口（可自定义 base URL）。
 
+Grok 和 Cursor 已支持，但默认关闭（`platforms.<名称>.enabled`）。
+
 ## 能做什么
 
 - **按难度路由**：低 / 中 / 高 / 超难四档，每档是一串「平台 + 模型 + 强度」，各带整数 `priority`（0 = 不启用）。数字小的先用；同级的按任务均衡分配，一个对话始终留在开始它的那个目标上。

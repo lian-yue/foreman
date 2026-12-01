@@ -87,6 +87,9 @@ def cmd_run(args):
 
     if spec:
         p = providers[spec["provider"]]
+        if not p.enabled:
+            die(f"{p.name} is turned off; turn it on with `foreman config "
+                f"{'platforms' if p.kind == 'cli' else 'apis'}.{p.name}.enabled true`", runner.EXIT_NONE)
         if p.kind == "api" and not args.user_asked:
             die(f"{p.name} is used only when the user asks for it; pass --user-asked once they have", runner.EXIT_NOT_ASKED)
         cands = routing.named_candidates(config, p, spec, effort or "high")
@@ -356,6 +359,9 @@ def cmd_status(args):
     for p in providers.values():
         if not any(pn == p.name for pn, _ in picked):
             continue
+        if not p.enabled:
+            out.append({"provider": p.name, "off": True})
+            continue
         if p.kind == "cli" and not p.installed():
             out.append({"provider": p.name, "installed": False})
             continue
@@ -375,8 +381,9 @@ def cmd_status(args):
     for a in out:
         if a["provider"] != current:
             current = a["provider"]
-            print(f"\n{current}" + ("  (not installed)" if a.get("installed") is False else ""))
-        if a.get("installed") is False:
+            print(f"\n{current}" + ("  (not installed)" if a.get("installed") is False else "")
+                  + (f"  (turned off: platforms.{current}.enabled)" if a.get("off") else ""))
+        if a.get("installed") is False or a.get("off"):
             continue
         flag = "READY" if a["ready"] else f"NO: {a['why_not']}"
         login = "signed in" if a["signed_in"] else "NOT signed in"

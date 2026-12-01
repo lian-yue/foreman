@@ -13,6 +13,8 @@ foreman lets a coding agent hand tasks to other coding agents the way it hands t
 | Cursor | `cursor-agent` | a HOME of its own, file credential store |
 | OpenAI / Anthropic / Gemini / xAI APIs, any OpenAI-compatible endpoint | — | one key per account, optional base URL |
 
+Grok and Cursor are supported but turned off by default (`platforms.<name>.enabled`).
+
 ## What it does
 
 - **Routing by difficulty.** Four tiers (low, medium, high, ultra); each is a list of provider + model + effort entries with an integer `priority` (0 = off). Lower priorities are tried first; candidates with the same priority share the work per task, and a conversation stays where it started.

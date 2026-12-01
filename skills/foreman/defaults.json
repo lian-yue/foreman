@@ -44,14 +44,14 @@
       "app_data_names": ["antigravity", "gemini"]
     },
     "grok": {
-      "enabled": true,
+      "enabled": false,
       "default_model": "grok",
       "share": {
         ".": ["config.toml", "AGENTS.md", "skills", "hooks", "installed-plugins", "trusted_folders.toml", "sandbox.toml", "models_cache.json", "docs"]
       }
     },
     "cursor": {
-      "enabled": true,
+      "enabled": false,
       "default_model": "grok",
       "share": {
         ".cursor": ["mcp.json", "skills-cursor", "plugins", "rules", "commands", "agents"]
@@ -88,34 +88,22 @@
   "tiers": {
     "low": [
       {
-        "use": "grok",
-        "model": "grok",
-        "effort": "high",
-        "priority": 1
-      },
-      {
-        "use": "cursor",
-        "model": "grok",
-        "effort": "high",
-        "priority": 2
-      },
-      {
         "use": "codex",
         "model": "sol",
         "effort": "medium",
-        "priority": 3
+        "priority": 1
       },
       {
         "use": "agy",
         "model": "neon",
         "effort": "medium",
-        "priority": 4
+        "priority": 2
       },
       {
         "use": "agy",
         "model": "carbon",
         "effort": "medium",
-        "priority": 5
+        "priority": 3
       }
     ],
     "medium": [
@@ -142,12 +130,6 @@
         "model": "astra",
         "effort": "high",
         "priority": 4
-      },
-      {
-        "use": "cursor",
-        "model": "opus",
-        "effort": "high",
-        "priority": 5
       }
     ],
     "high": [
@@ -168,12 +150,6 @@
         "model": "astra",
         "effort": "xhigh",
         "priority": 3
-      },
-      {
-        "use": "cursor",
-        "model": "opus",
-        "effort": "xhigh",
-        "priority": 4
       }
     ],
     "ultra": [
@@ -188,12 +164,6 @@
         "model": "neon",
         "effort": "xhigh",
         "priority": 2
-      },
-      {
-        "use": "cursor",
-        "model": "opus",
-        "effort": "xhigh",
-        "priority": 3
       }
     ]
   },
