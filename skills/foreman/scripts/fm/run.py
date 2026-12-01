@@ -8,6 +8,7 @@ asked, what the agent said and did, its answer), so a conversation can be read l
 """
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,7 +17,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
-from . import apis, catalog, errors, routing, status, store
+from . import apis, catalog, errors, models, routing, status, store
 from .backends import BACKENDS, ProgressLog, Result, one_line
 from .gitdiff import changed_paths, git_snapshot
 from .providers import AUTH_RE
@@ -139,6 +140,17 @@ class LiveEcho:
                 return
 
 
+# Variables a host agent CLI sets for its commands: an agent foreman starts is not inside that host.
+HOST_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_", "CLAUDE_PID", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CURSOR_AGENT",
+                "CURSOR_CONVERSATION_ID", "CURSOR_REQUEST_ID", "GROK_AGENT", "GROK_SANDBOX", "GROK_SESSION_ID",
+                "ANTIGRAVITY_", "AI_AGENT")
+
+
+def scrub_env(env):
+    base = dict(env if env is not None else os.environ)
+    return {k: v for k, v in base.items() if not k.startswith(HOST_MARKERS)}
+
+
 # ---------------------------------------------------------------- process control
 
 def _descendants(pid):
@@ -179,6 +191,10 @@ def kill_tree(proc):
         return
     pids = _descendants(proc.pid)
     for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)               # its own session: the whole group, double forks too
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
         for pid in pids + [proc.pid]:
             try:
                 os.kill(pid, sig)
@@ -216,7 +232,10 @@ def run_cli(config, job, cand, model, effort, name, prompt):
         (run_dir / "prompt.md").write_text(prompt)
         build, parse = BACKENDS[p.backend]
         cmd, stdin_text = build(job, model, run_dir, prompt)
-    except RuntimeError as e:
+        cmd[0] = shutil.which(cmd[0]) or cmd[0]     # Windows: npm .cmd shims need the full path
+        if not Path(job.cd).is_dir():
+            raise RuntimeError(f"folder {job.cd} does not exist")
+    except (RuntimeError, OSError) as e:
         return Outcome("setup", cand, model, effort, detail=str(e))
     (run_dir / "command.json").write_text(json.dumps({"cmd": [c if len(c) < 400 else c[:400] + "…" for c in cmd],
                                                        "cwd": job.cd}, indent=2, ensure_ascii=False))
@@ -230,8 +249,22 @@ def run_cli(config, job, cand, model, effort, name, prompt):
     before, start, timed_out = git_snapshot(job.cd), time.time(), False
     popen_extra = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     with open(run_dir / "stdout.log", "w") as out, open(run_dir / "stderr.log", "w") as err:
-        proc = subprocess.Popen(cmd, cwd=job.cd, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL,
-                                stdout=out, stderr=err, text=True, env=job.child_env, **popen_extra)
+        try:
+            proc = subprocess.Popen(cmd, cwd=job.cd, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL,
+                                    stdout=out, stderr=err, text=True, env=scrub_env(job.child_env), **popen_extra)
+        except OSError as e:                     # e.g. a prompt over the OS argument limit
+            progress.stop()
+            echo.__exit__()
+            note_session(name, running=False)
+            return Outcome("setup", cand, model, effort, run_dir=run_dir, detail=f"could not start {cmd[0]}: {e}")
+
+        def stop(signum, frame):                  # foreman stopped (host timeout, task stopped): stop the agent too
+            kill_tree(proc)
+            raise SystemExit(128 + signum)
+        handlers = {}
+        for sig in ("SIGTERM", "SIGHUP"):
+            if hasattr(signal, sig):
+                handlers[getattr(signal, sig)] = signal.signal(getattr(signal, sig), stop)
         try:
             proc.communicate(input=stdin_text, timeout=job.timeout or None)
         except subprocess.TimeoutExpired:
@@ -240,6 +273,9 @@ def run_cli(config, job, cand, model, effort, name, prompt):
         except KeyboardInterrupt:
             kill_tree(proc)
             raise
+        finally:
+            for sig, old in handlers.items():
+                signal.signal(sig, old)
     elapsed = time.time() - start
     progress.stop()
     echo.__exit__()
@@ -260,7 +296,9 @@ def run_cli(config, job, cand, model, effort, name, prompt):
     kind = "ok" if ok else ("timeout" if timed_out else "failed")
     detail = ""
     if not ok and not timed_out:
-        blob = "\n".join(res.errors) + "\n" + stderr_text[-4000:]   # the error channel only
+        # The agent's own error events, else the last lines of stderr: never whole stderr, which can
+        # hold file contents (patch failures) full of words like "quota" or "401".
+        blob = "\n".join(res.errors) or "\n".join(stderr_text.strip().splitlines()[-8:])
         kind = errors.classify(blob) or ("auth" if AUTH_RE.search(blob) else "failed")
         detail = one_line(blob.strip(), 600)
     cost = res.cost if res.cost is not None else (apis.estimate_cost(config, model, res.tokens)
@@ -344,16 +382,20 @@ def after_quota(config, out):
         store.update_state(lambda st: st.setdefault("api_blocked", {}).__setitem__(
             c.key, {"at": store.stamp(store.now()), "reason": out.detail[:200]}))
         return f"{c.key} blocked until the user asks for it again (or states a new balance)"
-    if routing.check_quota(config, c) is not None and status.cooldowns(c.key):
+    if getattr(c.provider, "free_probe", False) and routing.check_quota(config, c) is not None \
+            and status.cooldowns(c.key):
         cds = status.cooldowns(c.key)
         return "; ".join(f"{c.key} {s} cooling down until {v['until'][5:16].replace('T', ' ')}" for s, v, _ in cds)
-    reset = errors.parse_reset(out.detail + "\n" + out.stderr[-2000:])
+    reset = errors.parse_reset(out.detail + "\n" + "\n".join(out.stderr.strip().splitlines()[-8:]))
     if reset and reset > store.now():
         until, how = reset + status.RESET_GRACE, "reset time + 1 min"
     else:
         until, how = store.now() + timedelta(hours=float(config.get("quota_cooldown_hours", 24))), "no reset time given"
-    status.set_cooldown(config, c.key, "all", until, f"quota; {how}")
-    return f"{c.key} cooling down until {until:%m-%d %H:%M} ({how}); checked again within the TTL"
+    # A limit that names the model's family ("usage limit for Opus") stops only that family.
+    named = [f for f in models.families_of(out.model or "") if f in out.detail.lower()]
+    scope = f"family:{named[0]}" if named else "all"
+    status.set_cooldown(config, c.key, scope, until, f"quota; {how}")
+    return f"{c.key} {scope} cooling down until {until:%m-%d %H:%M} ({how}); checked again within the TTL"
 
 
 def note_event(cand, kind, **fields):
@@ -392,7 +434,10 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
     state = store.load_state()
     tried, host = [], host_platform()
     for group in routing.order(config, state, cands):
-        for cand in group:
+        remaining = list(group)
+        while remaining:
+            cand = remaining[0] if follow_up else routing.claim(remaining)
+            remaining.remove(cand)
             if cand.provider.kind == "cli" and is_self(config, None, cand.provider.name, cand.account, host):
                 tried.append(f"{cand.label()}: this is you (the host and its account); use your own subagent for it")
                 continue
@@ -406,8 +451,6 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
             if why:
                 tried.append(f"{cand.label()}: {why}")
                 continue
-            if not follow_up:
-                routing.note_assigned(cand)
             out = attempt(config, job, cand, model, effort, name, prompt)
             if out.cost:
                 apis.record_spend(cand.provider.name, cand.account, out.cost)
@@ -453,7 +496,7 @@ def report(out, tried, name, job, state):
     print(f"## {c.provider.name} report ({status_word}, {out.elapsed:.0f}s)")
     if tried:
         print("- skipped: " + " | ".join(tried))
-    print(f"- ran on: {c.provider.name} / account {c.account} / model {out.model} / effort {out.effort}"
+    print(f"- ran on: {c.provider.name} / account {'default' if c.account == 'main' else c.account} / model {out.model} / effort {out.effort}"
           + (" / API call" if job.oneshot and c.provider.kind == "api" else f" / mode {job.mode}"))
     print(f"- name: {name}  (continue: foreman send {name} · conversation: foreman show {name})")
     print(f"- folder: {job.cd}")
@@ -491,7 +534,11 @@ def read_prompt(prompt_words, prompt_file):
         parts.append(" ".join(words))
     if ("-" in (prompt_words or []) or not parts) and not sys.stdin.isatty():
         if os.name == "nt":
-            parts.append(sys.stdin.read())
+            got = []                               # no select() on pipes: read in a thread, 30 s at most
+            reader = threading.Thread(target=lambda: got.append(sys.stdin.read()), daemon=True)
+            reader.start()
+            reader.join(30)
+            parts += got
         else:
             import select
             ready, _, _ = select.select([sys.stdin], [], [], 30)   # a caller's stdin may never close

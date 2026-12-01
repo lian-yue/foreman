@@ -59,7 +59,16 @@ def parse_time(text):
     return datetime.fromisoformat(text) if text else None
 
 
+def private_dir(path):
+    """Create a folder only the user can read (conversations, sign-ins and keys live under it)."""
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(path, 0o700)
+
+
 def write_atomic(path, text, mode=None):
+    if path.parent == DATA_DIR or path.parent == CONFIG_DIR:
+        private_dir(path.parent)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(text)
@@ -83,8 +92,16 @@ def lock_file(f, blocking=True):
     try:
         if os.name == "nt":
             import msvcrt
+            import time
             f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+            while True:                            # LK_LOCK gives up after ~10 s: keep waiting
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if not blocking:
+                        raise
+                    time.sleep(0.2)
         else:
             import fcntl
             fcntl.flock(f, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
@@ -98,7 +115,7 @@ def lock_file(f, blocking=True):
 @contextmanager
 def locked():
     """One lock for every read-modify-write of foreman's files, across parallel runs."""
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    private_dir(DATA_DIR)
     with open(DATA_DIR / ".lock", "a+") as f:
         lock_file(f)
         yield

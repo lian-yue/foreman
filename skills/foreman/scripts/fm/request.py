@@ -17,9 +17,10 @@ import re
 from . import accounts, models, status
 from .providers import MAIN
 
-XHIGH_RE = re.compile(r"超高|极高|特高|最高|超强|extra[\s_-]*high|x[\s_-]?high|very[\s_-]*high|max(imum)?|ultra", re.I)
-HIGH_RE = re.compile(r"高|high", re.I)
-MEDIUM_RE = re.compile(r"中|低|medium|(?<![a-z])(med|low)(?![a-z])", re.I)   # low is never run: it becomes medium
+# English effort words only as whole words (an account "highland" or "max2" is not an effort).
+XHIGH_RE = re.compile(r"超高|极高|特高|最高|超强|(?<![a-z0-9])(extra[\s_-]*high|x[\s_-]?high|very[\s_-]*high|max(imum)?|ultra)(?![a-z0-9])", re.I)
+HIGH_RE = re.compile(r"高|(?<![a-z0-9])high(?![a-z0-9])", re.I)
+MEDIUM_RE = re.compile(r"中|低|(?<![a-z0-9])(medium|med|low)(?![a-z0-9])", re.I)   # low is never run: it becomes medium
 API_RE = re.compile(r"(?<![a-z])api(?![a-z])|接口", re.I)
 FAST_RE = re.compile(r"(?<![a-z])fast(?![a-z])|快速|极速", re.I)
 SELF_RE = re.compile(r"自己|本体|own\s*(sub)?agent|yourself|(?<![a-z])self(?![a-z])|subagent|子代理|子\s*agent", re.I)
@@ -123,8 +124,12 @@ def parse(text, config, providers):
     elif MEDIUM_RE.search(t):
         effort = "medium"
     t = MEDIUM_RE.sub(" ", HIGH_RE.sub(" ", t))
-    t = re.sub(r"([a-z])(\d)", r"\1 \2", re.sub(r"(\d)([a-z])", r"\1 \2", t))
-    words = re.findall(r"[a-z0-9][a-z0-9._%+@-]*", t)
+    # "grok4.7" / "sol6.1" / "6.1sol" carry a version; "work2" (an account) does not.
+    known = set(_family_vendors(providers)) | set(models.VENDOR_WORDS)
+    words = []
+    for w in re.findall(r"[a-z0-9][a-z0-9._%+@-]*", t):
+        m = re.fullmatch(r"([a-z]+)(\d+(?:\.\d+)*)", w) or re.fullmatch(r"(\d+(?:\.\d+)*)([a-z]+)", w)
+        words += [x for x in m.groups()] if m and (m.group(1) in known or m.group(2) in known) else [w]
     versions = [w for w in words if re.fullmatch(r"\d+(\.\d+)*", w)]
     wants_api = bool(API_RE.search(raw))
     host = host_platform()
@@ -202,6 +207,19 @@ def select(text, config, providers):
     and the platform account itself (email, its local part, a user name or label; fuzzy, globs and
     "X 开头 / 包含 X / X 结尾"). No words at all: every account."""
     low = (text or "").lower()
+    # "agy/c": that platform's account, exactly.
+    exact = []
+    for prov, acct in re.findall(r"([a-z0-9][a-z0-9-]*)/([^\s/,，]+)", low):
+        p = providers.get(prov) or next((x for x in providers.values() if prov in x.aliases), None)
+        if p:
+            names = [n for n, _ in accounts.accounts(config, p)]
+            hit = acct if acct in names else (MAIN if acct in accounts.DEFAULT_WORDS else None)
+            exact += [(p.name, hit)] if hit else [(p.name, n) for n in accounts.match(config, p, [acct])]
+    if exact:
+        low = re.sub(r"[a-z0-9][a-z0-9-]*/[^\s/,，]+", " ", low)
+        text = low
+        if not low.strip():
+            return exact
     wants_api = bool(API_RE.search(low))
     words = re.findall(r"[^\s,，]+", low)
     platform_words = {a: p.name for p in providers.values() if p.kind == "cli" for a in p.aliases}
@@ -232,5 +250,5 @@ def select(text, config, providers):
             continue
         names = accounts.match(config, p, pats) if pats else [n for n, _ in accounts.accounts(config, p)]
         out += [(p.name, n) for n in names]
-    return out
+    return exact + [x for x in out if x not in exact]
 

@@ -49,11 +49,21 @@ def put(key, value, config, resets=()):
     return value
 
 
+def remove(key):
+    """Forget one entry outright."""
+    store.update_json(store.CACHE_FILE, lambda c: c.pop(key, None))
+
+
 def drop(prefix=""):
-    """Forget entries (all, or those whose key starts with prefix): `foreman refresh`."""
+    """Forget entries whose key starts with prefix (all with ""): `foreman refresh`. Cooldowns are
+    not forgotten but made due for their check, so an account known to be out of quota is checked
+    (where a free probe exists) rather than blindly given a task."""
     def change(c):
         for k in [k for k in c if k.startswith(prefix)]:
-            c.pop(k)
+            if k.startswith("cooldown|"):
+                c[k]["expires"] = store.stamp(store.now())
+            else:
+                c.pop(k)
     store.update_json(store.CACHE_FILE, change)
 
 
@@ -88,8 +98,15 @@ def cooldowns(target_key):
     return out
 
 
-def clear_cooldowns(target_prefix):
-    drop(f"cooldown|{target_prefix}")
+def clear_cooldowns(target):
+    """Lift cooldowns of one account ("agy/c") or of every account of a provider ("agy")."""
+    def change(c):
+        for k in list(c):
+            if k.startswith("cooldown|"):
+                key = k.split("|")[1]
+                if key == target or key.split("/")[0] == target:
+                    c.pop(k)
+    store.update_json(store.CACHE_FILE, change)
 
 
 def dump():

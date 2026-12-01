@@ -80,6 +80,38 @@ class Errors(unittest.TestCase):
         self.assertIsNone(errors.parse_reset("Quota resets at 2099-12-03T07:54:16Z"))   # > 35 days: ignored
 
 
+class ReviewRegressions(unittest.TestCase):
+    def test_rate_limit_with_wait_is_not_quota(self):
+        self.assertEqual(errors.classify("Rate limit exceeded, retry after 20s"), "rate")
+        self.assertEqual(errors.classify("402 Payment Required: usage balance exhausted"), "quota")
+        self.assertEqual(errors.classify("Cannot use this model: x"), "setup")
+
+    def test_compact_and_hour_only_resets(self):
+        r = errors.parse_reset("Quota exhausted. Resets in 106h57m55s")
+        self.assertAlmostEqual((r - store.now()).total_seconds(), 106 * 3600 + 57 * 60 + 55, delta=5)
+        self.assertEqual(errors.parse_reset("limit reached, resets 5pm").hour, 17)
+
+    def test_codex_reconnects_are_not_errors(self):
+        from fm.backends import Result, codex_parse
+        d = Path(tempfile.mkdtemp())
+        (d / "stdout.log").write_text("\n".join([
+            '{"type":"thread.started","thread_id":"t"}',
+            '{"type":"error","message":"Reconnecting... 2/5 (Selected model is at capacity.)"}',
+            '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}',
+            '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}']))
+        res = Result()
+        codex_parse(d, res)
+        self.assertEqual((res.errors, res.final), ([], "done"))
+
+    def test_refresh_keeps_cooldowns_due(self):
+        config = {"cache_ttl_minutes": 60}
+        status.set_cooldown(config, "agy/r", "all", store.now() + timedelta(hours=5), "t")
+        status.drop()
+        (scope, value, due), = status.cooldowns("agy/r")
+        self.assertTrue(due)
+        status.clear_cooldowns("agy/r")
+
+
 class Requests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -136,6 +168,17 @@ class Requests(unittest.TestCase):
         self.assertIn(("agy", "main"), sel("agy 默认"))                   # the default folder
         self.assertNotIn(("agy", "main"), sel("agy de 开头"))             # default words match only exactly
         self.assertEqual({p for p, _ in sel("agy")}, {"agy"})          # platform only
+
+    def test_provider_slash_account_and_digits(self):
+        self.assertEqual(request.select("agy/c", self.config, self.providers), [("agy", "c")])
+        s = self.parse("agy work2 neon")
+        self.assertEqual((s["family"], s["version"]), ("neon", None))
+        self.assertEqual(self.parse("grok4.7")["version"], "4.7")
+
+    def test_pausing_a_platform_leaves_its_model_elsewhere(self):
+        grok_on_cursor = routing.Candidate(self.providers["cursor"], "main", "grok", "high", (1, 1))
+        self.assertFalse(routing.paused({"paused": ["grok"]}, grok_on_cursor))
+        self.assertTrue(routing.paused({"paused": ["model:grok"]}, grok_on_cursor))
 
     def test_patterns(self):
         from fm import accounts

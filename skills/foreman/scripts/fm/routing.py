@@ -8,6 +8,7 @@ conversation stays where it started. A candidate is skipped while it is paused, 
 budget or cooling down; when its cooldown is due for a check, platforms with a free quota probe
 are checked, the others get the task as their check.
 """
+import json
 from dataclasses import dataclass, field
 from datetime import timedelta
 
@@ -65,9 +66,10 @@ def named_candidates(config, provider, spec, effort):
 
 
 def paused(state, cand):
-    """Paused by the user: the provider, one account, a model family, or a provider's family."""
+    """Paused by the user: a provider ("grok"), one account ("agy/c"), or a model family on every
+    platform ("model:carbon"). Pausing grok the platform leaves Cursor's grok model alone."""
     marks = set(state.get("paused", []))
-    keys = {cand.provider.name, cand.key, cand.model, f"{cand.provider.name}:{cand.model}", f"{cand.key}:{cand.model}"}
+    keys = {cand.provider.name, cand.key, f"model:{cand.model.lower()}"}
     return bool(marks & keys)
 
 
@@ -90,15 +92,14 @@ def unavailable(config, state, cand, model_id=None):
     elif not signed_in(config, cand):
         return "not signed in"
     scopes = p.quota_scopes(model_id) if model_id else ["all"]
-    for scope, value, due in status.cooldowns(cand.key):
-        if scope not in scopes:
-            continue
+    live = [(sc, v, due) for sc, v, due in status.cooldowns(cand.key) if sc in scopes]
+    if any(due for _, _, due in live) and getattr(p, "free_probe", False):
+        check_quota(config, cand)                  # one probe; it lifts or renews every scope
+        live = [(sc, v, due) for sc, v, due in status.cooldowns(cand.key) if sc in scopes]
+    for scope, value, due in live:
         if not due:
             return f"cooldown until {value['until'][5:16].replace('T', ' ')} ({value['reason']})"
-        if p.quota(cand.account) is not None:
-            check_quota(config, cand)
-            return unavailable(config, state, cand, model_id) if any(
-                s == scope for s, _, d in status.cooldowns(cand.key) if not d) else None
+    for scope, _, _ in live:
         cand.notes.append(f"cooldown due for a check: this task is the check ({scope})")
     return None
 
@@ -112,8 +113,8 @@ def signed_in(config, cand):
 
 
 def check_quota(config, cand):
-    """Probe the quota (free on agy and Codex), cache it by the TTL rule, and turn empty buckets
-    into cooldowns / lift cooldowns whose bucket came back."""
+    """Read the quota (agy: a free live probe; Codex: what its last run recorded), cache it by the TTL
+    rule, and turn empty buckets into cooldowns / lift cooldowns whose bucket came back."""
     rows = cand.provider.quota(cand.account)
     if rows is None:
         return None
@@ -126,7 +127,7 @@ def check_quota(config, cand):
             empty.setdefault(r["scope"], []).append(r.get("reset"))
     for scope, value, _ in status.cooldowns(cand.key):
         if scope not in empty:
-            status.drop(status.cooldown_key(cand.key, scope))          # came back (maybe early)
+            status.remove(status.cooldown_key(cand.key, scope))        # came back (maybe early)
     for scope, resets in empty.items():
         # Every empty bucket of the scope must be back: the latest reset; unknown -> default hours.
         if all(resets):
@@ -149,6 +150,13 @@ def order(config, state, cands):
     return out
 
 
-def note_assigned(cand):
-    store.update_state(lambda st: st.setdefault("assigned", {}).__setitem__(f"{cand.key}:{cand.model}",
-                                                                            store.stamp(store.now())))
+def claim(remaining):
+    """Take the candidate of a rank given a task least recently, and mark it given now, in one locked
+    step: runs started at the same moment get different candidates."""
+    with store.locked():
+        st = store.read_json(store.STATE_FILE, {})
+        given = st.setdefault("assigned", {})
+        cand = min(remaining, key=lambda c: given.get(f"{c.key}:{c.model}", ""))
+        given[f"{cand.key}:{cand.model}"] = store.stamp(store.now())
+        store.write_atomic(store.STATE_FILE, json.dumps(st, indent=1, ensure_ascii=False))
+    return cand

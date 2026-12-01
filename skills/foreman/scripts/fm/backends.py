@@ -259,17 +259,20 @@ def codex_cmd(args, model, run_dir, prompt):
             common += ["-c", f"sandbox_workspace_write.writable_roots=[{roots}]"]
         cmd = ["codex", "exec", "resume"] + common
         for img in args.image or []:
-            cmd += ["-i", img]
+            cmd += [f"--image={img}"]          # -i takes several values and would eat the "-"
         return cmd + (["--last"] if args.resume == "last" else [args.resume]) + ["-"], prompt
     cmd = ["codex", "exec"] + common + ["-C", args.cd]
     for d in args.add_dir or []:
         cmd += ["--add-dir", d]
     for img in args.image or []:
-        cmd += ["-i", img]
+        cmd += [f"--image={img}"]          # -i takes several values and would eat the "-"
     return cmd + ["-"], prompt
 
 
 def codex_parse(run_dir, res):
+    # Codex reports errors it then recovers from ("Reconnecting... 2/5"); only errors after the last
+    # completed turn, or a failed turn, mean the run failed.
+    pending = []
     for line in (run_dir / "stdout.log").read_text().splitlines():
         try:
             ev = json.loads(line)
@@ -279,6 +282,7 @@ def codex_parse(run_dir, res):
         if t == "thread.started":
             res.session = ev.get("thread_id")
         elif t == "turn.completed":
+            pending = []
             u = ev.get("usage") or {}
             if u:
                 tk = res.tokens or {"input": 0, "cached_input": 0, "output": 0}
@@ -292,7 +296,11 @@ def codex_parse(run_dir, res):
                              f" out {u.get('output_tokens', 0):,}, reasoning {u.get('reasoning_output_tokens', 0):,}")
         elif t in ("turn.failed", "error"):
             e = ev.get("error") or ev
-            res.errors.append((e.get("message") if isinstance(e, dict) else None) or json.dumps(e, ensure_ascii=False)[:500])
+            msg = (e.get("message") if isinstance(e, dict) else None) or json.dumps(e, ensure_ascii=False)[:500]
+            if t == "turn.failed":
+                res.errors.append(msg)
+            elif not msg.startswith("Reconnecting"):      # retried by codex itself
+                pending.append(msg)
         elif t == "item.completed":
             item = ev.get("item", {})
             it = item.get("type")
@@ -306,6 +314,7 @@ def codex_parse(run_dir, res):
             elif it == "error" and "is deprecated" not in item.get("message", ""):
                 # Config deprecation notices arrive as error items; they are warnings, not a failed run.
                 res.errors.append(item.get("message", "")[:500])
+    res.errors += pending
     last = run_dir / "final.md"
     if last.exists() and last.read_text().strip():
         res.final = last.read_text().strip()
@@ -335,7 +344,7 @@ def grok_cmd(args, model, run_dir, prompt):
 
 def grok_parse(run_dir, res):
     events, other = json_events((run_dir / "stdout.log").read_text(errors="replace"))
-    words, end = [], None
+    words, end = [], None                  # words: the text since the last tool call = the answer
     for e in events:
         t = e.get("type")
         if t == "text":
@@ -344,6 +353,7 @@ def grok_parse(run_dir, res):
         elif t == "tool_call":
             res.commands.append((grok_tool(e), None))
             res.saw_work = True
+            words = []
         elif t == "end":
             end = e
         elif t == "error":
@@ -471,17 +481,20 @@ def cursor_parse(run_dir, res):
     if not events:
         res.final = res.plain_output = out
         return
-    said, result = [], None
+    said, since_tool, result = [], [], None
     for e in events:
         res.session = e.get("session_id") or e.get("sessionId") or e.get("chatId") or e.get("chat_id") or res.session
         t = e.get("type")
         if t == "assistant":
             parts = (e.get("message") or {}).get("content") or []
-            said.append("".join(p.get("text", "") for p in parts if isinstance(p, dict)))
+            text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+            said.append(text)
+            since_tool.append(text)
             res.saw_work = True
         elif t == "tool_call" and e.get("subtype") == "started":
             res.commands.append((cursor_tool(e), None))
             res.saw_work = True
+            since_tool = []
         elif t == "error":
             res.errors.append(one_line(e.get("message") or e.get("error") or e, 500))
         elif t == "result":
@@ -490,7 +503,9 @@ def cursor_parse(run_dir, res):
         res.final = "\n".join(x for x in said if x.strip()).strip()   # partial: stopped before the end
         res.incomplete = True
         return
-    res.final = str(result.get("result") or result.get("text") or "").strip()
+    # Cursor's result is every assistant message run together; the answer is what came after the
+    # last tool call.
+    res.final = "".join(since_tool).strip() or str(result.get("result") or result.get("text") or "").strip()
     if result.get("is_error") or result.get("subtype") not in (None, "success"):
         res.errors.append(json.dumps({k: result.get(k) for k in ("subtype", "error") if result.get(k)}, ensure_ascii=False))
         if res.final:
