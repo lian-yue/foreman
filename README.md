@@ -66,7 +66,7 @@ $F pause cursor;  $F resume cursor;  $F clear agy/b
 
 ## Layout
 
-`scripts/foreman.py` (commands) on top of `scripts/fm/`: `store` (files, locking), `status` (TTL cache, cooldowns), `providers` (per-platform accounts, identity, models, quota), `models` (id → vendor/family/version, resolution), `request` (free text → provider/accounts/model/effort, host detection), `accounts`, `routing` (candidates, availability, balancing), `run` (attempts, fallback, transcripts, reports), `backends` (per-CLI command and output parsing), `apis` + `api_call.py` (keys, balances, one-shot calls), `errors` (quota / 429 / reset times).
+`scripts/foreman.py` (commands) on top of `scripts/fm/`: `store` (layered settings, files, locking), `status` (TTL cache, cooldowns), `providers` (per-platform accounts, identity, models, quota, account folders), `catalog` (per-account model lists), `models` (id → vendor/family/version, resolution), `request` (free text → provider/accounts/model/effort, account selector, host detection), `accounts`, `routing` (candidates, availability, balancing), `run` (attempts, fallback, transcripts, reports), `backends` (per-CLI command and output parsing), `approval` (the approval chain, writable places, read-only rules), `acp` (agy over the Agent Client Protocol), `claude_host` (Claude Code host permission prompts), `codex_server` (Codex app-server), `workspace` (write scopes, conflict policy, worktree / copy isolation, patches), `apis` + `api_call.py` (keys, balances, one-shot calls), `errors` (quota / 429 / reset times).
 
 Tests: `python3 -m unittest discover -s tests` (decision logic only; they start no agent).
 

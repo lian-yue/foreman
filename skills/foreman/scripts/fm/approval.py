@@ -108,8 +108,8 @@ def writable_roots(job):
 
 
 def _writable(path, job):
-    p = str((Path(path) if os.path.isabs(path) else Path(job.cd) / path).resolve())
-    for root in writable_roots(job):
+    p = (Path(path) if os.path.isabs(path) else Path(job.cd) / path).resolve().as_posix()
+    for root in (r.replace(os.sep, "/") for r in writable_roots(job)):
         if any(ch in root for ch in "*?["):
             if glob_match(p, root):
                 return True
@@ -165,10 +165,19 @@ def by_host(config, job, req, run_name, echo, hint=""):
     the user)."""
     q = store.DATA_DIR / "approvals" / run_name
     q.mkdir(parents=True, exist_ok=True)
-    rid = f"{len(list(q.glob('*.json'))) + 1}"
-    entry = {"id": rid, "run": run_name, "kind": req.kind, "subject": req.subject(), "title": req.title,
-             "asked": store.stamp(store.now()), "decision": None, "hint": hint}
-    store.write_atomic(q / f"{rid}.json", json.dumps(entry, indent=1, ensure_ascii=False))
+    n = len(list(q.glob("*.json")))
+    while True:                                   # claim the next number atomically: requests can arrive together
+        n += 1
+        entry = {"id": str(n), "run": run_name, "kind": req.kind, "subject": req.subject(), "title": req.title,
+                 "asked": store.stamp(store.now()), "decision": None, "hint": hint}
+        try:
+            fd = os.open(q / f"{n}.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(entry, indent=1, ensure_ascii=False))
+        break
+    rid = str(n)
     echo(f"APPROVAL NEEDED #{rid}: {req.kind}: {one(req.subject(), 200)}{' (' + hint + ')' if hint else ''}"
          f"  ->  foreman approve {run_name} {rid}  |  foreman deny {run_name} {rid}")
     settings = config.get("approval") or {}
@@ -177,9 +186,7 @@ def by_host(config, job, req, run_name, echo, hint=""):
         cur = store.read_json(q / f"{rid}.json", entry)
         if cur.get("decision") in ("allow", "deny"):
             if cur.get("always") and cur["decision"] == "allow":
-                rules = list(getattr(job, "allow_rules", None) or [])
-                rules.append(f"{'cmd' if req.kind == 'execute' else req.kind}:{req.subject()}")
-                job.allow_rules = rules
+                job.always = (getattr(job, "always", None) or set()) | {(req.kind, req.subject())}
             return cur["decision"], f"host: {cur.get('reason') or cur['decision']}"
         time.sleep(1)
     out = settings.get("on_timeout", "deny")
@@ -187,19 +194,41 @@ def by_host(config, job, req, run_name, echo, hint=""):
     return out, "host: no answer in time"
 
 
+def read_only_command(config, cmd):
+    """A command on the read-only list (config approval.read_only_commands) with none of the write
+    markers (approval.write_markers: redirection, -delete, rm, sed -i...)."""
+    a = config.get("approval") or {}
+    c = " " + " ".join((cmd or "").split()) + " "
+    if any(m in c for m in a.get("write_markers", [])):
+        return False
+    return any(fnmatch.fnmatch(c.strip(), pat) for pat in a.get("read_only_commands", []))
+
+
 def decide(config, job, req, run_name, echo):
-    """(allow?, who decided, why) for one request, walking the chain. A read-only run never gets an
-    edit, whatever the chain says."""
-    if read_only(job) and req.kind == "edit" and not (req.paths and all(_writable(p, job) for p in req.paths)):
+    """(allow?, who decided, why) for one request, walking the chain.
+    A read-only run never gets an edit outside its writable places; its commands pass only when on
+    the read-only list or allowed by an approver that judges them (a final "auto" allows nothing
+    there unless the platform runs a real read-only sandbox). "--always" answers repeat exactly."""
+    key = (req.kind, req.subject())
+    if key in (getattr(job, "always", None) or set()):
+        echo(f"allowed (always): {req.kind}: {one(req.subject(), 160)}")
+        return True, "always", "approved before with --always"
+    ro = read_only(job)
+    if ro and req.kind == "edit" and not (req.paths and all(_writable(p, job) for p in req.paths)):
         echo(f"DENIED (read-only run): {req.kind}: {one(req.subject(), 160)}")
         return False, "read-only", "read-only run"
+    if ro and req.kind == "execute" and read_only_command(config, req.command):
+        echo(f"allowed (read-only command): {one(req.command, 160)}")
+        return True, "read-only command", "on the read-only command list"
     chain = chain_of(config, job)
     for i, approver in enumerate(chain):
         if approver == "auto":
             # The clear cases itself (rules); the rest passes on, or is allowed when nobody follows
-            # (the platform's sandbox still holds).
+            # (the platform's sandbox still holds) - never a command or tool in a read-only run
+            # without a real read-only sandbox.
             decision, why = by_rules(config, job, req)
-            if not decision and i == len(chain) - 1:
+            if not decision and i == len(chain) - 1 and not (ro and req.kind != "read"
+                                                             and not getattr(job, "readonly_sandbox", False)):
                 decision, why = "allow", "auto (within the sandbox)"
         elif approver == "allow":
             decision, why = "allow", approver
@@ -227,8 +256,11 @@ def pending(run_name=None):
     root = store.DATA_DIR / "approvals"
     out = []
     for f in sorted(root.glob(f"{run_name or '*'}/*.json")) if root.is_dir() else []:
-        e = store.read_json(f, {})
-        if e.get("decision") is None:
+        try:
+            e = json.loads(f.read_text(encoding="utf-8") or "{}")
+        except (OSError, ValueError):
+            continue                              # being written this instant
+        if e.get("id") and e.get("decision") is None:
             out.append(e)
     return out
 

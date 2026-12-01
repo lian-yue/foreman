@@ -13,6 +13,7 @@ import threading
 import time
 
 from . import approval
+from .acp import RUNNING
 from .store import now
 
 TOOL_KINDS = {"Bash": "execute", "BashOutput": "read", "KillShell": "execute", "Edit": "edit", "MultiEdit": "edit",
@@ -20,9 +21,12 @@ TOOL_KINDS = {"Bash": "execute", "BashOutput": "read", "KillShell": "execute", "
               "WebFetch": "fetch", "WebSearch": "fetch", "TodoWrite": "read", "Task": "other"}
 # Flags of the plain run that decide permissions by themselves: the host decides instead.
 PERMISSION_FLAGS = {"--permission-mode": 1, "--settings": 1, "--allowedTools": 1, "--dangerously-skip-permissions": 0}
+# Claude Code's sandbox stays on (outside full mode), but sandboxed Bash still asks the host.
+HOST_SANDBOX = json.dumps({"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": False,
+                                       "allowUnsandboxedCommands": False}})
 
 
-def host_command(cmd):
+def host_command(cmd, mode):
     out, skip = [], 0
     for i, arg in enumerate(cmd):
         if skip:
@@ -32,17 +36,21 @@ def host_command(cmd):
             skip = PERMISSION_FLAGS[arg]
             continue
         out.append(arg)
+    # An explicit permission mode: shared settings (defaultMode, allow rules) must not skip the host.
+    out += ["--permission-mode", "default"] + (["--settings", HOST_SANDBOX] if mode != "full" else [])
     return out + ["--input-format", "stream-json", "--permission-prompts", "host", "--permission-prompt-tool", "stdio"]
 
 
 def run(config, job, cmd, prompt, run_dir, env, kill_tree):
     """Run one turn; returns (returncode, timed_out). stdout.log receives the CLI's stream."""
-    log = open(run_dir / "stdout.log", "w")
-    progress = open(run_dir / "progress.log", "a")
-    proc = subprocess.Popen(host_command(cmd), cwd=job.cd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=open(run_dir / "stderr.log", "w"), text=True, bufsize=1,
+    log = open(run_dir / "stdout.log", "w", encoding="utf-8")
+    progress = open(run_dir / "progress.log", "a", encoding="utf-8")
+    proc = subprocess.Popen(host_command(cmd, job.mode), cwd=job.cd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=open(run_dir / "stderr.log", "w", encoding="utf-8"), text=True,
+                            encoding="utf-8", errors="replace", bufsize=1,
                             **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
                                else {"start_new_session": True}))
+    RUNNING.append(proc)
     lock = threading.Lock()
 
     def send(obj):
@@ -55,6 +63,17 @@ def run(config, job, cmd, prompt, run_dir, env, kill_tree):
         progress.flush()
 
     def answer(msg):
+        try:
+            verdict = judge(msg)
+        except Exception as e:                     # noqa: BLE001 - must always answer: refuse
+            verdict = {"behavior": "deny", "message": f"foreman failed to decide: {e}"}
+        try:
+            send({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"],
+                                                           "response": verdict}})
+        except (OSError, ValueError):
+            pass
+
+    def judge(msg):
         req = msg.get("request") or {}
         name, inp = req.get("tool_name") or "", req.get("input") or {}
         r = approval.Request(kind=TOOL_KINDS.get(name, "other"), title=f"{name} {req.get('description') or ''}".strip(),
@@ -62,12 +81,7 @@ def run(config, job, cmd, prompt, run_dir, env, kill_tree):
                              paths=[v for k, v in inp.items() if k in ("file_path", "notebook_path", "path") and isinstance(v, str)],
                              raw=req)
         ok, _, why = approval.decide(config, job, r, job.run_name, say)
-        verdict = {"behavior": "allow", "updatedInput": inp} if ok else {"behavior": "deny", "message": f"denied: {why}"}
-        try:
-            send({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"],
-                                                           "response": verdict}})
-        except (OSError, ValueError):
-            pass
+        return {"behavior": "allow", "updatedInput": inp} if ok else {"behavior": "deny", "message": f"denied: {why}"}
 
     send({"type": "control_request", "request_id": "foreman-init", "request": {"subtype": "initialize", "hooks": None}})
     send({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}})

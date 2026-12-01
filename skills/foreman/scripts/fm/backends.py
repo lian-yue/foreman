@@ -84,7 +84,7 @@ class ProgressLog:
         self.thread.join(timeout=5)
 
     def _write(self, line):
-        with open(self.path, "a") as f:
+        with open(self.path, "a", encoding="utf-8") as f:
             f.write(f"[{now():%H:%M:%S}] {line}\n")
 
     def _flush_words(self):
@@ -256,7 +256,7 @@ def codex_parse(run_dir, res):
     # Codex reports errors it then recovers from ("Reconnecting... 2/5"); only errors after the last
     # completed turn, or a failed turn, mean the run failed.
     pending = []
-    for line in (run_dir / "stdout.log").read_text().splitlines():
+    for line in (run_dir / "stdout.log").read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
@@ -299,8 +299,8 @@ def codex_parse(run_dir, res):
                 res.errors.append(item.get("message", "")[:500])
     res.errors += pending
     last = run_dir / "final.md"
-    if last.exists() and last.read_text().strip():
-        res.final = last.read_text().strip()
+    if last.exists() and last.read_text(encoding="utf-8").strip():
+        res.final = last.read_text(encoding="utf-8").strip()
 
 
 def grok_cmd(args, model, run_dir, prompt):
@@ -319,14 +319,14 @@ def grok_cmd(args, model, run_dir, prompt):
         for d in args.add_dir or []:
             cmd += ["--add-dir", d]
     if args.schema:
-        cmd += ["--json-schema", Path(args.schema).read_text()]
+        cmd += ["--json-schema", Path(args.schema).read_text(encoding="utf-8")]
     if args.image:
         raise RuntimeError("grok backend: image attachments aren't supported by this wrapper")
     return cmd, None
 
 
 def grok_parse(run_dir, res):
-    events, other = json_events((run_dir / "stdout.log").read_text(errors="replace"))
+    events, other = json_events((run_dir / "stdout.log").read_text(encoding="utf-8", errors="replace"))
     words, end = [], None                  # words: the text since the last tool call = the answer
     for e in events:
         t = e.get("type")
@@ -395,7 +395,7 @@ def claude_cmd(args, model, run_dir, prompt):
         args.preset_session = str(uuid.uuid4())
         cmd += ["--session-id", args.preset_session]
     if args.schema:
-        cmd += ["--json-schema", Path(args.schema).read_text()]
+        cmd += ["--json-schema", Path(args.schema).read_text(encoding="utf-8")]
     if getattr(args, "budget_cap", None):
         cmd += ["--max-budget-usd", f"{args.budget_cap:.2f}"]
     if args.image:
@@ -404,7 +404,7 @@ def claude_cmd(args, model, run_dir, prompt):
 
 
 def claude_parse(run_dir, res):
-    out = (run_dir / "stdout.log").read_text(errors="replace").strip()
+    out = (run_dir / "stdout.log").read_text(encoding="utf-8", errors="replace").strip()
     events, _ = json_events(out)
     if not events:
         res.final = res.plain_output = out
@@ -452,14 +452,14 @@ def cursor_cmd(args, model, run_dir, prompt):
     if args.resume:
         cmd += ["--continue"] if args.resume == "last" else ["--resume", args.resume]
     if args.schema:
-        prompt += "\n\nReturn ONLY a JSON object matching this JSON Schema:\n" + Path(args.schema).read_text()
+        prompt += "\n\nReturn ONLY a JSON object matching this JSON Schema:\n" + Path(args.schema).read_text(encoding="utf-8")
     if args.image:
         raise RuntimeError("cursor backend: image attachments aren't supported by this wrapper")
     return cmd + ["--", prompt], None
 
 
 def cursor_parse(run_dir, res):
-    out = (run_dir / "stdout.log").read_text(errors="replace").strip()
+    out = (run_dir / "stdout.log").read_text(encoding="utf-8", errors="replace").strip()
     events, _ = json_events(out)
     if not events:
         res.final = res.plain_output = out
@@ -540,7 +540,7 @@ def gemini_cmd(args, model, run_dir, prompt):
 
 
 def gemini_parse(run_dir, res):
-    out = (run_dir / "stdout.log").read_text(errors="replace").strip()
+    out = (run_dir / "stdout.log").read_text(encoding="utf-8", errors="replace").strip()
     events, _ = json_events(out)
     if not events:
         res.final = res.plain_output = out
@@ -576,7 +576,7 @@ def gemini_parse(run_dir, res):
         res.errors.append(one_line(f"{result.get('status')}: {result.get('error') or ''}", 500))
     if not res.final:
         # A tool that needed a permission prompt: agy denies it and ends the turn with no answer.
-        stderr = (run_dir / "stderr.log").read_text(errors="replace") if (run_dir / "stderr.log").exists() else ""
+        stderr = (run_dir / "stderr.log").read_text(encoding="utf-8", errors="replace") if (run_dir / "stderr.log").exists() else ""
         denied = next((line for line in stderr.splitlines() if "auto-denied" in line), None)
         res.errors.append(one_line(denied, 400) if denied else "the agent ended its turn with no answer")
         res.final = spoken
