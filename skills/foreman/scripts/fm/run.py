@@ -328,6 +328,7 @@ def attempt(config, job, cand, model, effort, name, prompt):
         if out.kind != "rate":
             break
         wait = errors.retry_after(out.detail)
+        note_event(cand, "rate_limited", wait=wait)
         if wait is None or wait > float(config.get("rate_limit_wait_max_seconds", 60)):
             out.kind = "quota"                 # no short wait offered: treat as out of quota
             break
@@ -353,6 +354,13 @@ def after_quota(config, out):
         until, how = store.now() + timedelta(hours=float(config.get("quota_cooldown_hours", 24))), "no reset time given"
     status.set_cooldown(config, c.key, "all", until, f"quota; {how}")
     return f"{c.key} cooling down until {until:%m-%d %H:%M} ({how}); checked again within the TTL"
+
+
+def note_event(cand, kind, **fields):
+    """Remember the latest event of a kind per account (rate_limited, auth_failed, login) for status."""
+    def change(st):
+        st.setdefault("events", {}).setdefault(cand.key, {})[kind] = dict(fields, at=store.stamp(store.now()))
+    store.update_state(change)
 
 
 # ---------------------------------------------------------------- usage log
@@ -410,6 +418,7 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
                 else:
                     if out.kind == "auth":
                         status.put(f"login|{cand.key}", False, config)
+                        note_event(cand, "auth_failed", detail=out.detail[:200])
                     note = out.detail
                 tried.append(f"{cand.label()}: {out.kind} -> {one_line(note, 200)}")
                 state = store.load_state()

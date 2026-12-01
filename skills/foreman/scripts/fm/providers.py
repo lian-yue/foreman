@@ -5,9 +5,10 @@ An account of a CLI platform is one sign-in. "main" is the CLI's own default sig
 (its own folders, never touched). Every other account gets a folder under the data dir, pointed to
 by the platform's config-dir variable (CODEX_HOME, CLAUDE_CONFIG_DIR, GROK_HOME) or, without one, a
 HOME of its own. With "share_main_setup" (config, default true; per account: "share") that folder
-links back, as far as it safely can, to the main setup (config, plugins, skills, rules, MCP
-servers, model caches...), never to what is the account's own: its sign-in and its conversations
-(and, on macOS, the keychain the sign-in lives in). Set false, the platform's folder is fully its own.
+links back to a whitelist of the main setup per platform (settings, MCP servers, skills, plugins,
+rules); everything else is the account's own: sign-in, conversations, memories, history, logs and
+every id (installation, device, agent, project ids, telemetry), so accounts never look like one
+another's sessions. Set false, the platform's folder is fully its own.
 An account of an API is one key (and optionally its own base URL).
 """
 import base64
@@ -58,13 +59,18 @@ def home_env(home):
     return env
 
 
-def share_tree(real, dest, private=(), nested=None):
-    """Make `dest` show everything in `real` through links, except entries matching `private`
-    (glob patterns: the account's own sign-in and conversations, which it keeps in `dest`) and the
-    folders in `nested` ({name: (private, nested)}), mirrored the same way one level down. Only
-    missing entries are added: what an account already has of its own is never replaced."""
+def share_tree(real, dest, shared, nested=None):
+    """Make `dest` show the entries of `real` named in `shared` (glob patterns) through links, and the
+    folders in `nested` ({name: (shared, nested)}) mirrored the same way one level down. A whitelist:
+    anything else (sign-in, conversations, memories, ids such as installation/device/agent ids,
+    telemetry) stays the account's own. Missing entries are added; links this function made to an
+    entry no longer shared are removed; real files the account has of its own are never touched."""
     dest.mkdir(parents=True, exist_ok=True)
     nested = nested or {}
+    for target in list(dest.iterdir()):
+        if target.is_symlink() and os.readlink(target) == str(real / target.name) and target.name not in nested \
+                and not any(fnmatch.fnmatch(target.name, pat) for pat in shared):
+            target.unlink()
     if not real.is_dir():
         return
     for entry in real.iterdir():
@@ -72,18 +78,26 @@ def share_tree(real, dest, private=(), nested=None):
         if entry.name in nested:
             if not target.is_symlink():
                 share_tree(entry, target, *nested[entry.name])
-        elif not any(fnmatch.fnmatch(entry.name, pat) for pat in private):
+        elif any(fnmatch.fnmatch(entry.name, pat) for pat in shared):
             _link(entry, target)
 
 
 def isolated_home(home, nested):
-    """A HOME for one extra account of a platform with no config-dir variable: the real HOME
-    linked in, the platform's folders mirrored by `nested` (sign-in and conversations kept apart),
-    and the keychain. macOS keychain lookups follow HOME, so the account gets a keychain of its own
-    (empty password, never auto-locked, unlocked before each use); Preferences are linked one by one
-    except the keychain search list, so the real search list is never touched and no "keychain not
-    found" dialog comes up."""
-    share_tree(REAL_HOME, home, ("Library",), nested)
+    """A HOME for one extra account of a platform with no config-dir variable. Everything in the real
+    HOME is linked in for the agent's own commands (git config, toolchains...), except Library and
+    the platform's folders, which `nested` mirrors by whitelist. macOS keychain lookups follow HOME,
+    so the account gets a keychain of its own (empty password, never auto-locked, unlocked before
+    each use); Preferences are linked one by one except the keychain search list, so the real search
+    list is never touched and no "keychain not found" dialog comes up."""
+    home.mkdir(parents=True, exist_ok=True)
+    for entry in REAL_HOME.iterdir():
+        if entry.name == "Library":
+            continue
+        if entry.name in nested:
+            if not (home / entry.name).is_symlink():
+                share_tree(entry, home / entry.name, *nested[entry.name])
+        else:
+            _link(entry, home / entry.name)
     lib, real_lib = home / "Library", REAL_HOME / "Library"
     if sys.platform == "darwin" and real_lib.is_dir():
         lib.mkdir(exist_ok=True)
@@ -134,16 +148,16 @@ class Provider:
         rec = self.config.get("accounts", {}).get(self.name, {}).get(account, {}) or {}
         return bool(rec.get("share", self.config.get("share_main_setup", True)))
 
-    def mirror(self, account, real, dest, private):
-        """The account's config folder: links to the main one (except `private`) when it shares,
+    def mirror(self, account, real, dest, shared):
+        """The account's config folder: links to the main one's `shared` entries when it shares,
         else a folder of its own with nothing linked."""
-        share_tree(real, dest, private if self.shares(account) else ("*",))
+        share_tree(real, dest, shared if self.shares(account) else ())
 
     def own_home(self, account, nested):
         """A HOME of the account's own for a platform with no config-dir variable; `nested`
         says how its platform folders mirror the main ones (all private when not sharing)."""
         if not self.shares(account):
-            nested = {name: (("*",), None) for name in nested}
+            nested = {name: ((), None) for name in nested}
         isolated_home(self.account_dir(account), nested)
 
     def account_dir(self, account):
@@ -194,18 +208,15 @@ class Provider:
 class Codex(Provider):
     name, vendor, binary, backend, aliases = "codex", "openai", "codex", "codex", ("codex",)
 
-    # The account's own: sign-in, conversations and their indexes/state, logs, locks, temp files.
-    PRIVATE = ("auth.json*", "auth.lock", "sessions", "archived_sessions", "history.jsonl", "session_index.jsonl*",
-               "state_*.sqlite*", "thread_history_*", "thread-writer-locks", "logs_*.sqlite*", "shell_snapshots",
-               "tmp", ".tmp", "*codex-global-state*", "app-server-*", ".app-server-*", "ipc", "process_manager",
-               "queue_*.sqlite*", "sqlite", "*.lock", "installation_id", "worktrees", "attachments",
-               "external_agent_session_imports.json", "tui-thread-reference-capabilities", "generated_images")
+    # Shared with the main setup: settings and extensions only. Everything else is the account's
+    # own: sign-in, sessions and their indexes, memories, history, logs, ids, caches, app state.
+    SHARED = ("config.toml", "AGENTS.md", "skills", "plugins", "rules", "prompts", "models_cache.json")
 
     def env(self, account):
         d = self.account_dir(account)
         if d is None:
             return None
-        self.mirror(account, self._home(MAIN), d, self.PRIVATE)
+        self.mirror(account, self._home(MAIN), d, self.SHARED)
         return dict(os.environ, CODEX_HOME=str(d))
 
     def _home(self, account):
@@ -257,15 +268,14 @@ class Codex(Provider):
 class Claude(Provider):
     name, vendor, binary, backend, aliases = "claude", "anthropic", "claude", "claude", ("claude", "claude-code")
 
-    PRIVATE = (".credentials.json", ".claude.json*", "projects", "sessions", "session-env", "shell-snapshots",
-               "file-history", "history.jsonl", "todos", "statsig", "telemetry", "state", "backups", ".last-cleanup",
-               "spares", "ide", "debug", "*.lock")
+    SHARED = ("CLAUDE.md", "settings.json", "skills", "plugins", "agents", "commands", "hooks", "output-styles",
+              "keybindings.json")
 
     def env(self, account):
         d = self.account_dir(account)
         if d is None:
             return None
-        self.mirror(account, Path(os.environ.get("CLAUDE_CONFIG_DIR") or REAL_HOME / ".claude"), d, self.PRIVATE)
+        self.mirror(account, Path(os.environ.get("CLAUDE_CONFIG_DIR") or REAL_HOME / ".claude"), d, self.SHARED)
         return dict(os.environ, CLAUDE_CONFIG_DIR=str(d))
 
     def login_command(self, account):
@@ -292,14 +302,14 @@ class Claude(Provider):
 
 class Grok(Provider):
     name, vendor, binary, backend, aliases = "grok", "xai", "grok", "grok", ("grok",)
-    PRIVATE = ("auth.json*", "mcp_credentials.json", "sessions", "active_sessions*", "*.sock", "logs",
-               "worktrees*", "agent_id", "*.lock", "relocations", "last-copy.txt")
+    SHARED = ("config.toml", "AGENTS.md", "skills", "hooks", "installed-plugins", "trusted_folders.toml",
+              "sandbox.toml", "models_cache.json", "docs")
 
     def env(self, account):
         d = self.account_dir(account)
         if d is None:
             return None
-        self.mirror(account, Path(os.environ.get("GROK_HOME") or REAL_HOME / ".grok"), d, self.PRIVATE)
+        self.mirror(account, Path(os.environ.get("GROK_HOME") or REAL_HOME / ".grok"), d, self.SHARED)
         return dict(os.environ, GROK_HOME=str(d), GROK_LEADER_SOCKET=str(d / "leader.sock"))
 
     def identity(self, account):
@@ -324,8 +334,7 @@ class Cursor(Provider):
         d = self.account_dir(account)
         if d is None:
             return None
-        self.own_home(account, {".cursor": (("cli-config.json", "auth.json", "chats", "projects", "agent-cli-state.json",
-                                             "ai-tracking", "statsig-cache.json", "plans", "*.lock"), None)})
+        self.own_home(account, {".cursor": (("mcp.json", "skills-cursor", "plugins", "rules", "commands", "agents"), None)})
         # Cursor's keychain items have fixed names; the file store keeps each account's own.
         return dict(home_env(d), AGENT_CLI_CREDENTIAL_STORE="file")
 
@@ -354,20 +363,18 @@ class Cursor(Provider):
 
 class Agy(Provider):
     name, vendor, binary, backend, aliases = "agy", "google", "agy", "agy", ("agy", "antigravity")
-    # ~/.gemini: the Gemini CLI's sign-in and the IDE/app state are not agy's to share.
-    GEMINI_PRIVATE = ("google_accounts.json", "oauth_creds.json", "history", "tmp", "state.json*", "installation_id",
-                      "antigravity", "antigravity-backup", "antigravity-ide", "users", "tasks")
-    # ~/.gemini/antigravity-cli: the sign-in token and everything of its conversations.
-    CLI_PRIVATE = ("antigravity-oauth-token", "brain", "conversations", "conversation_summaries.db*", "jetbox_*",
-                   "jetski_state.pbtxt", "history.jsonl", "log", "cli.log", "daemon", "persistent_terminals",
-                   "presence", "implicit", "annotations", "crashes", "installation_id", "last_check.timestamp",
-                   "updater", "cache")
+    # ~/.gemini: settings, MCP servers, skills and plugins only; the Gemini CLI's and the app's
+    # sign-ins, agy's token, conversations, project ids and installation ids stay the account's own.
+    GEMINI_SHARED = ("settings.json", "trustedFolders.json", "GEMINI.md", "skills", "extensions")
+    CONFIG_SHARED = ("mcp_config.json", "plugins")
+    CLI_SHARED = ("settings.json", "skills", "plugins")
 
     def env(self, account):
         d = self.account_dir(account)
         if d is None:
             return None
-        self.own_home(account, {".gemini": (self.GEMINI_PRIVATE, {"antigravity-cli": (self.CLI_PRIVATE, None)})})
+        self.own_home(account, {".gemini": (self.GEMINI_SHARED, {"antigravity-cli": (self.CLI_SHARED, None),
+                                                               "config": (self.CONFIG_SHARED, None)})})
         return home_env(d)
 
     def login_command(self, account):
@@ -412,7 +419,10 @@ class Agy(Provider):
             except ValueError:
                 pass
             scope = "pool:gemini" if pool.startswith("gemini") else ("pool:claude" if pool.startswith("claude") else f"family:{pool.split()[0]}")
-            rows.append({"label": f"{cols[0].strip()} {cols[1].replace('Remaining', '').strip()}",
+            window = cols[1].lower()
+            window = "weekly" if "week" in window else ("5h" if "five" in window or "5" in window else cols[1].strip())
+            name = "Gemini" if pool.startswith("gemini") else ("Claude+GPT" if pool.startswith("claude") else cols[0].strip())
+            rows.append({"label": f"{name} {window}",
                          "left": float(m.group(1)), "reset": reset, "scope": scope})
         return rows or None
 
