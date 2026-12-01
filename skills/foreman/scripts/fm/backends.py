@@ -360,6 +360,9 @@ def grok_parse(run_dir, res):
         res.final = json.dumps(end["structuredOutput"], ensure_ascii=False)
     u = end.get("usage") or {}
     if u:
+        cr = u.get("cache_read_input_tokens", 0) or 0
+        res.tokens = {"input": (u.get("input_tokens", 0) or 0) + cr, "cached_input": cr,
+                      "output": (u.get("output_tokens", 0) or 0) + (u.get("reasoning_tokens", 0) or 0)}
         cost = end.get("total_cost_usd")
         res.usage = (f"in {u.get('input_tokens', 0):,} (cache read {u.get('cache_read_input_tokens', 0):,}),"
                      f" out {u.get('output_tokens', 0):,}, reasoning {u.get('reasoning_tokens', 0):,}"
@@ -435,6 +438,10 @@ def claude_parse(run_dir, res):
         res.errors.append(one_line(f"{result.get('subtype')}: {result.get('result') or result.get('errors') or ''}", 500))
     res.cost = result.get("total_cost_usd")
     u = result.get("usage") or {}
+    cr, cw = u.get("cache_read_input_tokens", 0) or 0, u.get("cache_creation_input_tokens", 0) or 0
+    if u:
+        res.tokens = {"input": (u.get("input_tokens", 0) or 0) + cr + cw, "cached_input": cr,
+                      "output": u.get("output_tokens", 0) or 0}
     res.usage = (f"in {u.get('input_tokens', 0):,} (cache read {u.get('cache_read_input_tokens', 0):,},"
                  f" write {u.get('cache_creation_input_tokens', 0):,}), out {u.get('output_tokens', 0):,}"
                  + (f", turns {result.get('num_turns')}" if result.get("num_turns") else ""))
@@ -490,6 +497,9 @@ def cursor_parse(run_dir, res):
             res.errors.append(res.final[:800])
     u = result.get("usage") or {}
     if u:
+        cr = u.get("cacheReadTokens", 0) or 0
+        res.tokens = {"input": (u.get("inputTokens", 0) or 0) + cr + (u.get("cacheWriteTokens", 0) or 0),
+                      "cached_input": cr, "output": u.get("outputTokens", 0) or 0}
         res.usage = ", ".join(f"{k} {v:,}" if isinstance(v, int) else f"{k} {v}" for k, v in u.items())
 
 
@@ -574,6 +584,9 @@ def gemini_parse(run_dir, res):
         res.final = spoken
     u = result.get("usage") or {}
     if u:
+        cr = u.get("cache_read_tokens", 0) or 0
+        res.tokens = {"input": (u.get("input_tokens", 0) or 0) + cr, "cached_input": cr,
+                      "output": (u.get("output_tokens", 0) or 0) + (u.get("thinking_tokens", 0) or 0)}
         res.usage = (f"in {u.get('input_tokens', 0):,} (cache read {u.get('cache_read_tokens', 0):,}),"
                      f" out {u.get('output_tokens', 0):,}, thinking {u.get('thinking_tokens', 0):,}"
                      + (f", turns {result.get('num_turns')}" if result.get("num_turns") else ""))
