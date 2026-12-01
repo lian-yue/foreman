@@ -6,13 +6,16 @@ says allow, deny, or passes the request on:
   rules          the rule lists (config "approval.allow" / "approval.deny"); reads pass; edits inside
                  the writable folders (the run's folder, --writes / --add-dir, the temp folders) pass;
                  anything else is passed on, not refused
-  auto           allow, relying on the platform's own sandbox for the run's mode
+  auto           the clear cases by the rules; the rest passes on, or, when auto is last, is
+                 allowed within the platform's own sandbox for the run's mode
   allow / deny   always
   model:<words>  ask a model (any platform, account or model a request can name: "model:sol",
                  "model:grok", "model:anthropic api opus 中") for allow / deny / unsure
   host           queue it for the host agent (or the user): `foreman approvals`, then
-                 `foreman approve <name> <id>` / `foreman deny ...`; the host may review it itself or
-                 with its own subagent. Unanswered within approval.timeout_seconds -> on_timeout.
+                 `foreman approve <name> <id>` / `foreman deny ...`. Unanswered within
+                 approval.timeout_seconds -> on_timeout.
+  self[:<model>] the same queue, for the host to review with its own subagent (on that model:
+                 "self:opus", "self:sonnet")
 Nothing decided at the end of the chain is denied. A chain that is just ["auto"] intercepts
 nothing: the platform's sandbox alone governs the run, as without approvals.
 """
@@ -26,10 +29,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import store
-
-DEFAULT_DENY = ("cmd:git push*", "cmd:*git push *", "cmd:rm -rf /*", "cmd:sudo *", "cmd:*curl *| *sh*",
-                "cmd:*mkfs*", "cmd:*dd if=*of=/dev/*")
-
 
 @dataclass
 class Request:
@@ -120,10 +119,10 @@ def _writable(path, job):
 
 
 def by_rules(config, job, req):
-    """Deny rules first; reads pass; edits inside the writable roots pass; allow rules; anything else
+    """Deny rules first (config approval.deny; the defaults deny git push, sudo, rm -rf / ...); reads pass; edits inside the writable roots pass; allow rules; anything else
     is passed on to the next approver (an agent that needs more says so, and the chain answers)."""
     rules = (config.get("approval") or {})
-    for pat in list(rules.get("deny", [])) + list(DEFAULT_DENY):
+    for pat in rules.get("deny", []):
         if _match(pat, req, job):
             return "deny", f"rule deny {pat}"
     if req.kind == "read":
@@ -161,16 +160,17 @@ def by_model(config, job, req, words):
     return None, None
 
 
-def by_host(config, job, req, run_name, echo):
-    """Queue it; wait for `foreman approve` / `foreman deny` (by the host agent or the user)."""
+def by_host(config, job, req, run_name, echo, hint=""):
+    """Queue it; wait for `foreman approve` / `foreman deny` (by the host agent, its own subagent, or
+    the user)."""
     q = store.DATA_DIR / "approvals" / run_name
     q.mkdir(parents=True, exist_ok=True)
     rid = f"{len(list(q.glob('*.json'))) + 1}"
     entry = {"id": rid, "run": run_name, "kind": req.kind, "subject": req.subject(), "title": req.title,
-             "asked": store.stamp(store.now()), "decision": None}
+             "asked": store.stamp(store.now()), "decision": None, "hint": hint}
     store.write_atomic(q / f"{rid}.json", json.dumps(entry, indent=1, ensure_ascii=False))
-    echo(f"APPROVAL NEEDED #{rid}: {req.kind}: {one(req.subject(), 200)}  ->  foreman approve {run_name} {rid}"
-         f"  |  foreman deny {run_name} {rid}")
+    echo(f"APPROVAL NEEDED #{rid}: {req.kind}: {one(req.subject(), 200)}{' (' + hint + ')' if hint else ''}"
+         f"  ->  foreman approve {run_name} {rid}  |  foreman deny {run_name} {rid}")
     settings = config.get("approval") or {}
     deadline = time.time() + float(settings.get("timeout_seconds", 600))
     while time.time() < deadline:
@@ -193,8 +193,15 @@ def decide(config, job, req, run_name, echo):
     if read_only(job) and req.kind == "edit" and not (req.paths and all(_writable(p, job) for p in req.paths)):
         echo(f"DENIED (read-only run): {req.kind}: {one(req.subject(), 160)}")
         return False, "read-only", "read-only run"
-    for approver in chain_of(config, job):
-        if approver == "auto" or approver == "allow":
+    chain = chain_of(config, job)
+    for i, approver in enumerate(chain):
+        if approver == "auto":
+            # The clear cases itself (rules); the rest passes on, or is allowed when nobody follows
+            # (the platform's sandbox still holds).
+            decision, why = by_rules(config, job, req)
+            if not decision and i == len(chain) - 1:
+                decision, why = "allow", "auto (within the sandbox)"
+        elif approver == "allow":
             decision, why = "allow", approver
         elif approver == "deny":
             decision, why = "deny", "deny"
@@ -202,8 +209,10 @@ def decide(config, job, req, run_name, echo):
             decision, why = by_rules(config, job, req)
         elif approver.startswith("model:"):
             decision, why = by_model(config, job, req, approver[len("model:"):].strip())
-        elif approver == "host":
-            decision, why = by_host(config, job, req, run_name, echo)
+        elif approver == "host" or approver == "self" or approver.startswith("self:"):
+            model = approver.partition(":")[2].strip()
+            hint = ("review it with your own subagent" + (f" on {model}" if model else "")) if approver != "host" else ""
+            decision, why = by_host(config, job, req, run_name, echo, hint)
         else:
             decision, why = None, None
         if decision:

@@ -14,7 +14,7 @@ Rules:
 import os
 import re
 
-from . import accounts, models, status
+from . import accounts, models
 from .providers import MAIN
 
 # English effort words only as whole words (an account "highland" or "max2" is not an effort).
@@ -98,12 +98,22 @@ def native_platform(providers, vendor):
     return next((p.name for p in providers.values() if p.kind == "cli" and p.vendor == vendor), None)
 
 
+def _config_for(providers):
+    return next(iter(providers.values())).config
+
+
 def _family_vendors(providers):
     """{family word: {vendor}} from the cached catalogs (stale is fine for reading words)."""
     out = {}
+    from .catalog import cached_ids, catalog
     for p in providers.values():
-        ids, _ = status.get(f"catalog|{p.name}", include_stale=True)
-        for mid in ids or []:
+        ids = cached_ids(p)
+        if not ids and (p.kind == "api" or p.installed()):
+            try:                                   # no list cached yet: read one (cached for the TTL)
+                ids = catalog(_config_for(providers), p)
+            except (RuntimeError, ValueError, OSError):
+                ids = []
+        for mid in ids:
             for fam in models.families_of(mid):
                 out.setdefault(fam, set()).add(models.vendor_of(mid, p.vendor))
     return out

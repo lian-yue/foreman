@@ -1,8 +1,12 @@
 """Where foreman keeps things, and safe read-modify-write of its JSON files.
 
+Settings come in layers, each overriding the one before:
+  defaults.json (shipped)  <  global ~/.config/foreman/config.json  <  project .foreman/config.json
+  (found from the run's folder upward: a repository or folder of its own)  <  the run's flags.
+Dicts merge key by key; any other value (lists included) replaces the one below.
+
 Three places, by how they may be lost:
-  config  ~/.config/foreman/config.json      the user's settings (tiers, accounts, APIs); merged
-                                              over defaults.json, which holds every default
+  config  ~/.config/foreman/config.json      the user's global settings (tiers, accounts, APIs)
   data    ~/.local/share/foreman/            state that can't be rebuilt: API keys, balances,
                                               pauses, sessions, run logs, extra-account homes
   cache   ~/Library/Caches/foreman/v1/       the TTL status cache (model lists, quota, cooldowns):
@@ -133,6 +137,38 @@ def update_json(path, change, default=None, mode=None):
 
 # ---------------------------------------------------------------- config
 
+PROJECT_FILE = Path(".foreman") / "config.json"
+START = [Path.cwd()]                       # the folder whose project settings apply (the run's -C)
+
+
+def project_config_file(start=None):
+    """The nearest .foreman/config.json from `start` upward, or None."""
+    here = Path(start or START[0]).resolve()
+    for d in [here, *here.parents]:
+        if (d / PROJECT_FILE).is_file():
+            return d / PROJECT_FILE
+    return None
+
+
+def project_target(start=None):
+    """Where a new project setting goes: the existing project file, else the repository root (or
+    the folder) of `start`."""
+    found = project_config_file(start)
+    if found:
+        return found
+    here = Path(start or START[0]).resolve()
+    root = next((d for d in [here, *here.parents] if (d / ".git").exists()), here)
+    return root / PROJECT_FILE
+
+
+def layers(start=None):
+    """[(name, path, settings)] from the lowest layer up."""
+    proj = project_config_file(start)
+    return [("default", DEFAULTS_FILE, read_json(DEFAULTS_FILE, {})),
+            ("global", CONFIG_FILE, read_json(CONFIG_FILE, {})),
+            ("project", proj, read_json(proj, {}) if proj else {})]
+
+
 def _merge(base, over):
     """Dicts merge key by key; any other value (lists included) replaces the default."""
     out = dict(base)
@@ -141,13 +177,17 @@ def _merge(base, over):
     return out
 
 
-def load_config():
-    return _merge(read_json(DEFAULTS_FILE, {}), read_json(CONFIG_FILE, {}))
+def load_config(start=None):
+    out = {}
+    for _, _, data in layers(start):
+        out = _merge(out, data)
+    return out
 
 
-def update_config(change):
-    """Change the user's config.json (only what the user set; defaults stay in defaults.json)."""
-    return update_json(CONFIG_FILE, change)
+def update_config(change, scope="global"):
+    """Change the user's global config.json, or (scope "project") the project's .foreman/config.json.
+    Only what the user set is written; defaults stay in defaults.json."""
+    return update_json(CONFIG_FILE if scope == "global" else project_target(), change)
 
 
 def load_state():

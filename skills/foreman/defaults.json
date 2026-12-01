@@ -7,40 +7,56 @@
   "default_timeout_seconds": 1800,
   "conflict": {
     "on_conflict": "allow",
-    "isolate": "worktree"
+    "isolate": "worktree",
+    "copy_ignore": ["node_modules", ".cache", "__pycache__", ".venv", "target", "dist"]
   },
   "approval": {
     "chain": ["auto"],
     "allow": [],
-    "deny": [],
+    "deny": ["cmd:git push*", "cmd:*git push *", "cmd:rm -rf /*", "cmd:sudo *", "cmd:*curl *| *sh*", "cmd:*mkfs*", "cmd:*dd if=*of=/dev/*"],
     "timeout_seconds": 600,
     "on_timeout": "deny"
   },
-  "efforts": [
-    "medium",
-    "high",
-    "xhigh"
-  ],
+  "efforts": ["medium", "high", "xhigh"],
   "platforms": {
     "codex": {
       "enabled": true,
-      "default_model": "sol"
+      "default_model": "sol",
+      "share": {
+        ".": ["config.toml", "AGENTS.md", "skills", "plugins", "rules", "prompts", "models_cache.json"]
+      }
     },
     "claude": {
       "enabled": true,
-      "default_model": "opus"
+      "default_model": "opus",
+      "share": {
+        ".": ["CLAUDE.md", "settings.json", "skills", "plugins", "agents", "commands", "hooks", "output-styles", "keybindings.json"]
+      }
     },
     "agy": {
       "enabled": true,
-      "default_model": "neon"
+      "default_model": "neon",
+      "share": {
+        ".gemini": ["settings.json", "trustedFolders.json", "GEMINI.md", "skills", "extensions"],
+        ".gemini/config": ["mcp_config.json", "plugins"],
+        ".gemini/antigravity-cli": ["settings.json", "skills", "plugins"]
+      },
+      "app_data_names": ["antigravity", "gemini"]
     },
     "grok": {
       "enabled": true,
-      "default_model": "grok"
+      "default_model": "grok",
+      "share": {
+        ".": ["config.toml", "AGENTS.md", "skills", "hooks", "installed-plugins", "trusted_folders.toml", "sandbox.toml", "models_cache.json", "docs"]
+      }
     },
     "cursor": {
       "enabled": true,
-      "default_model": "grok"
+      "default_model": "grok",
+      "share": {
+        ".cursor": ["mcp.json", "skills-cursor", "plugins", "rules", "commands", "agents"]
+      },
+      "app_data_names": ["cursor"]
     }
   },
   "apis": {
@@ -182,57 +198,27 @@
     ]
   },
   "prices": {
-    "gpt-6-astra": [
-      10.0,
-      1.0,
-      50.0
-    ],
-    "gpt-6.1-sol": [
-      2.0,
-      0.2,
-      10.0
-    ],
-    "claude-opus-5-5": [
-      4.0,
-      0.2,
-      20.0
-    ],
-    "claude-fable-5-1": [
-      10.0,
-      0.25,
-      50.0
-    ],
-    "gemini-4-neon": [
-      3.0,
-      0.15,
-      15.0
-    ],
-    "gemini-4-carbon": [
-      4.0,
-      0.2,
-      20.0
-    ],
-    "gemini-4-argon": [
-      4.0,
-      0.2,
-      20.0
-    ],
-    "gemini-4-hydrogen": [
-      1.5,
-      0.075,
-      7.5
-    ]
+    "gpt-6-astra": [10.0, 1.0, 50.0],
+    "gpt-6.1-sol": [2.0, 0.2, 10.0],
+    "claude-opus-5-5": [4.0, 0.2, 20.0],
+    "claude-fable-5-1": [10.0, 0.25, 50.0],
+    "gemini-4-neon": [3.0, 0.15, 15.0],
+    "gemini-4-carbon": [4.0, 0.2, 20.0],
+    "gemini-4-argon": [4.0, 0.2, 20.0],
+    "gemini-4-hydrogen": [1.5, 0.075, 7.5]
   },
-  "fallback_price": [
-    10.0,
-    1.0,
-    50.0
-  ],
+  "fallback_price": [10.0, 1.0, 50.0],
   "accounts": {},
   "tier_timeout_seconds": {
     "low": 300,
     "medium": 1200,
     "high": 1800,
     "ultra": 3600
+  },
+  "tier_default_effort": {
+    "low": "medium",
+    "medium": "high",
+    "high": "xhigh",
+    "ultra": "xhigh"
   }
 }

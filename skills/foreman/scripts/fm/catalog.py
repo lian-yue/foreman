@@ -1,39 +1,53 @@
-"""Model lists per provider, through the status cache (TTL rule), and picking a model.
+"""Model lists per account, through the status cache (TTL rule), and picking a model.
 
-A list is read from the platform at most once per TTL; a model named but not in the cached list
-refreshes it once (a new version may have come out). `foreman refresh` drops the cache.
+Accounts of one platform can see different models (one plan has no fable, another stops at 5.1),
+so each account's list is cached on its own: read from the platform at most once per TTL (default
+1 h), so a new version shows up within the TTL. A model named but missing from an account's cached
+list refreshes that list once. A family without a version is always that account's newest.
+`foreman refresh [who]` forgets the lists (all, or the accounts named).
 """
 import re
 
 from . import accounts, apis, models, providers, status, store
 
 
-def catalog(config, provider, fresh=False):
-    key = f"catalog|{provider.name}"
-    if not fresh:
-        hit = status.get(key)
-        if hit is not None:
-            return hit
-    # The first account that answers (main may be signed out while others work).
-    ids, errors = None, []
-    for account, _ in accounts.accounts(config, provider):
+def _read(provider, account):
+    if provider.kind == "api":
+        if not provider.key(account):
+            raise RuntimeError(f"no key for {provider.name}/{account}")
+        res = apis.call(provider, account, {"action": "models"}, timeout=60)
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error") or "model listing failed")
+        return [i for i in res["text"].splitlines() if i]
+    return provider.catalog(account)
+
+
+def catalog(config, provider, account=None, fresh=False):
+    """An account's model ids (account None: the first account that answers, for listings)."""
+    names = [account] if account else [n for n, _ in accounts.accounts(config, provider)]
+    errors = []
+    for name in names:
+        key = f"catalog|{provider.name}/{name}"
+        if not fresh:
+            hit = status.get(key)
+            if hit is not None:
+                return hit
         try:
-            if provider.kind == "api":
-                if not provider.key(account):
-                    continue
-                res = apis.call(provider, account, {"action": "models"}, timeout=60)
-                if not res.get("ok"):
-                    raise RuntimeError(res.get("error") or "model listing failed")
-                ids = [i for i in res["text"].splitlines() if i]
-            else:
-                ids = provider.catalog(account)
-            break
+            ids = _read(provider, name)
         except (RuntimeError, ValueError, OSError) as e:
-            errors.append(f"{account}: {str(e)[:200]}")
-    if ids is None:
-        raise RuntimeError("; ".join(errors) or f"no {provider.name} account to list models with")
-    _note_newer(provider, ids)
-    return status.put(key, ids, config)
+            errors.append(f"{name}: {str(e)[:200]}")
+            continue
+        _note_newer(provider, ids)
+        return status.put(key, ids, config)
+    raise RuntimeError("; ".join(errors) or f"no {provider.name} account to list models with")
+
+
+def cached_ids(provider):
+    """Every model id any account of this provider has listed (stale too): for reading requests."""
+    out = set()
+    for key, (ids, _) in status.entries(f"catalog|{provider.name}/"):
+        out.update(ids or [])
+    return sorted(out)
 
 
 def _note_newer(provider, ids):
@@ -65,9 +79,9 @@ def agy_on_key(config, api, env, model, effort):
     return models.resolve(ids, family, models.version_of(model), effort)
 
 
-def pick(config, provider, family, version=None, effort=None, fast=False, exact=False):
-    """(model id, effort it runs at). An exact id passes through; a family resolves to its newest
-    version (or the asked one). A miss refreshes the list once before failing."""
+def pick(config, provider, family, version=None, effort=None, fast=False, exact=False, account=None):
+    """(model id, effort it runs at) on this account. An exact id passes through; a family resolves
+    to the newest version the account has (or the asked one). A miss refreshes the list once."""
     if exact:
         return family, effort
     if provider.name == "claude" and version:
@@ -75,7 +89,7 @@ def pick(config, provider, family, version=None, effort=None, fast=False, exact=
         return f"claude-{family.lower()}-{version.replace('.', '-')}", effort
     for fresh in (False, True):
         try:
-            return models.resolve(catalog(config, provider, fresh=fresh), family, version, effort, fast)
+            return models.resolve(catalog(config, provider, account, fresh=fresh), family, version, effort, fast)
         except LookupError:
             if fresh:
                 raise

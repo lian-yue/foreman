@@ -52,7 +52,7 @@ echo "$KEY" | $F key openai-api work;  $F balance openai-api 50 --account work
 $F pause cursor;  $F resume cursor;  $F clear agy/b
 ```
 
-`skills/foreman/SKILL.md` is what the agent reads. Settings go in `~/.config/foreman/config.json`, merged over [defaults.json](skills/foreman/defaults.json) (tiers, platforms, APIs, prices, TTL); keys, balances, sessions and extra-account sign-ins in `~/.local/share/foreman/`; the status cache in the user cache folder (`~/Library/Caches/foreman`, `~/.cache/foreman`). `FOREMAN_HOME` puts all three under one folder. `foreman migrate` imports the previous `~/.claude/foreman` setup without changing it.
+`skills/foreman/SKILL.md` is what the agent reads; behaviour lives in settings, layered: [defaults.json](skills/foreman/defaults.json) < global `~/.config/foreman/config.json` < project `.foreman/config.json` (from the run's folder upward) < the run's flags. `foreman config list` shows every value and its layer; `config`, `tier`, `approval` change them (`--project` for the project layer), `--unset` / `reset` restores the layer below. Other data: keys, balances, sessions and extra-account sign-ins in `~/.local/share/foreman/`; the status cache in the user cache folder (`~/Library/Caches/foreman`, `~/.cache/foreman`). `FOREMAN_HOME` puts all three under one folder. `foreman migrate` imports the previous `~/.claude/foreman` setup without changing it.
 
 ## Known limits
 

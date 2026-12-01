@@ -123,7 +123,8 @@ class ApprovalsAndScopes(unittest.TestCase):
         from fm import approval
         R = approval.Request
         j = self.job(writes=["pkg/x"])
-        self.assertEqual(approval.by_rules({}, j, R("execute", "", command="git push origin main"))[0], "deny")
+        defaults = store.read_json(store.DEFAULTS_FILE, {})
+        self.assertEqual(approval.by_rules(defaults, j, R("execute", "", command="git push origin main"))[0], "deny")
         self.assertEqual(approval.by_rules({}, j, R("edit", "", paths=["pkg/x/a.go"]))[0], "allow")
         self.assertEqual(approval.by_rules({}, j, R("edit", "", paths=["/tmp/scratch"]))[0], "allow")
         self.assertIsNone(approval.by_rules({}, j, R("edit", "", paths=["pkg/y/b.go"]))[0])     # passed on

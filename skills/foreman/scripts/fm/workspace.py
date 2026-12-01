@@ -108,7 +108,7 @@ def isolate(job, name, how):
     dest = store.DATA_DIR / "copies" / name
     if not dest.exists():
         shutil.copytree(src, dest, symlinks=True, ignore=shutil.ignore_patterns(
-            *(job.copy_ignore or ["node_modules", ".cache", "__pycache__", ".venv", "target", "dist"])))
+            *(job.copy_ignore or [])))
     job.cd = str(dest)
     job.isolation = {"how": "copy", "path": str(dest), "from": str(src)}
     return f"worked in a copy {dest} of {src}; its changes: foreman patch {name}"
