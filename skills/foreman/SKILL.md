@@ -7,7 +7,7 @@ description: Hand coding tasks to other AI coding agents the way you would to yo
 
 You dispatch: judge the task, pick a difficulty tier (or what the user named), write the brief, run it, check the result, follow up. foreman picks the platform, account, model and effort, skips whatever is out of quota, paused or signed out, and returns one report.
 
-Run it as `python3 <this skill's folder>/scripts/foreman.py` (below: `foreman`). Python 3.9+; nothing else to install for the CLI platforms.
+Run it as `python3 <this skill's folder>/scripts/foreman.py` (below: `foreman`). Grok and Cursor are turned off by default (`foreman config platforms.grok.enabled true` turns one on). Python 3.9+; nothing else to install for the CLI platforms.
 
 ## Your own subagent first, when it names you
 

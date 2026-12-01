@@ -46,7 +46,7 @@ def tier_candidates(config, providers, tier):
     for entry in config["tiers"].get(tier, []):
         prio = int(entry.get("priority", 1))
         p = providers.get(entry["use"])
-        if prio <= 0 or p is None:
+        if prio <= 0 or p is None or not p.enabled:
             continue
         only = entry.get("accounts")
         for name, rec in accounts.accounts(config, p):
@@ -77,6 +77,8 @@ def unavailable(config, state, cand, model_id=None):
     """Why this candidate can't take a task now, or None. Makes no request unless a cooldown is
     due for its check and the platform has a free quota probe."""
     p = cand.provider
+    if not p.enabled:
+        return f"turned off (platforms.{p.name}.enabled)"
     if paused(state, cand):
         return "paused"
     if not p.installed():
