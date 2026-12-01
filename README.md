@@ -53,7 +53,7 @@ $F pause cursor;  $F resume cursor;  $F clear agy/b
 
 ## Known limits
 
-- agy, Cursor and the Gemini CLI take the prompt as a command-line argument: very long briefs can hit the OS argument limit (the run then moves on to the next candidate), and local users can see the prompt in `ps`. Pass long material as files the agent reads.
+- agy and Cursor take the prompt as a command-line argument: very long briefs can hit the OS argument limit (the run then moves on to the next candidate), and local users can see the prompt in `ps`. Pass long material as files the agent reads.
 - "Files changed" is the repository's `git status` before and after: parallel runs in one repository see each other's edits.
 - An API agent run gets its key in its environment (the vendor CLI needs it there); a command the agent runs could print it.
 - Shared files (the per-platform whitelist) are the main setup's own files: a CLI that rewrites its settings changes them for every sharing account. Use `account share ... off` for an account that must not.

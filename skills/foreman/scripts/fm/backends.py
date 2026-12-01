@@ -6,7 +6,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from .store import locked, now, write_atomic
+from .store import now
 
 class Result:
     def __init__(self):
@@ -145,25 +145,8 @@ class ProgressLog:
             self._cursor(e, t)
         elif self.agent == "claude":
             self._claude(e, t)
-        elif self.agent == "geminicli":
-            self._geminicli(e, t)
         elif self.agent == "agy":
             self._gemini(e)
-
-    def _geminicli(self, e, t):
-        if t == "init":
-            self._found_session(e.get("session_id"))
-        elif t == "message" and e.get("role") == "assistant":
-            self.words.append(e.get("content") or "")
-        elif t == "tool_use":
-            self._flush_words()
-            if e.get("tool_name") != "update_topic":          # its own bookkeeping, not work
-                self._write("run: " + geminicli_tool(e))
-        elif t == "tool_result" and e.get("status") not in (None, "success"):
-            self._write("  failed or denied")
-        elif t == "result":
-            self._flush_words()
-            self._write(f"done ({e.get('status')})")
 
     def _gemini(self, e):
         ev = e.get("event")
@@ -607,99 +590,7 @@ def gemini_parse(run_dir, res):
                      + (f", turns {result.get('num_turns')}" if result.get("num_turns") else ""))
 
 
-def geminicli_tool(e):
-    args = e.get("parameters") or {}
-    detail = next((args[k] for k in ("command", "file_path", "path", "dir_path", "pattern", "query", "url")
-                   if args.get(k)), "")
-    return one_line(f"{e.get('tool_name') or 'tool'} {detail}".strip())
-
-
-def gemini_api_alias(home, model, effort):
-    """A Gemini CLI model alias that pins the thinking level (the CLI has no effort flag). Added to
-    the agent home's settings (both the plain and the sandbox copy) and never removed, so parallel
-    runs with other efforts don't disturb each other."""
-    name = f"fm-{model}-{effort}"
-    with locked():
-        for settings in (home / ".gemini" / "settings.json", home / ".cache" / ".gemini" / "settings.json"):
-            try:
-                data = json.loads(settings.read_text())
-            except (OSError, json.JSONDecodeError):
-                data = {}
-            aliases = data.setdefault("modelConfigs", {}).setdefault("customAliases", {})
-            want = {"modelConfig": {"model": model, "generateContentConfig": {
-                "thinkingConfig": {"thinkingLevel": effort.upper()}}}}
-            if aliases.get(name) != want:
-                aliases[name] = want
-                write_atomic(settings, json.dumps(data, indent=1))
-    return name
-
-
-def geminicli_cmd(args, model, run_dir, prompt):
-    """gemini-api agent runs: the Gemini CLI on the user's AI Studio key, in a HOME of its own.
-    read = plan mode, write = yolo inside the CLI's sandbox (writes outside -C are refused),
-    full = yolo with no sandbox."""
-    home = Path(args.child_env["HOME"])
-    if args.schema:
-        prompt += "\n\nReturn ONLY a JSON object matching this JSON Schema:\n" + Path(args.schema).read_text()
-    if args.image:
-        raise RuntimeError("gemini CLI backend: image attachments aren't supported by this wrapper")
-    cmd = ["gemini", "-p", prompt, "-m", gemini_api_alias(home, model, args.effort),
-           "--output-format", "stream-json", "--skip-trust"]
-    cmd += {"read": ["--approval-mode", "plan", "--sandbox"], "write": ["--approval-mode", "yolo", "--sandbox"],
-            "full": ["--approval-mode", "yolo"]}[args.mode]
-    for d in args.add_dir or []:
-        cmd += ["--include-directories", str(Path(d).expanduser().resolve())]
-    if args.resume:
-        cmd += ["--resume", "latest" if args.resume == "last" else args.resume]
-    else:
-        args.preset_session = str(uuid.uuid4())
-        cmd += ["--session-id", args.preset_session]
-    return cmd, None
-
-
-def geminicli_parse(run_dir, res):
-    out = (run_dir / "stdout.log").read_text(errors="replace").strip()
-    events, _ = json_events(out)
-    if not events:
-        res.final = res.plain_output = out
-        return
-    since_tool, said, result = [], [], None
-    for e in events:
-        t = e.get("type")
-        if t == "init":
-            res.session = e.get("session_id") or res.session
-        elif t == "message" and e.get("role") == "assistant":
-            since_tool.append(e.get("content") or "")
-            said.append(e.get("content") or "")
-            res.saw_work = True
-        elif t == "tool_use":
-            if e.get("tool_name") != "update_topic":
-                res.commands.append((geminicli_tool(e), None))
-            since_tool = []
-            res.saw_work = True
-        elif t == "error":
-            res.errors.append(one_line(e.get("message") or e, 500))
-        elif t == "result":
-            result = e
-    answer = "".join(since_tool).strip() or "".join(said).strip()
-    if result is None:
-        res.final = answer               # partial: stopped before the end
-        res.incomplete = True
-        return
-    res.final = answer
-    if result.get("status") != "success":
-        err = result.get("error")
-        res.errors.append(one_line((err.get("message") if isinstance(err, dict) else err) or result.get("status"), 500))
-    st = result.get("stats") or {}
-    if st:
-        out_tokens = max(st.get("total_tokens", 0) - st.get("input_tokens", 0), st.get("output_tokens", 0))
-        res.tokens = {"input": st.get("input_tokens", 0), "cached_input": st.get("cached", 0), "output": out_tokens}
-        res.usage = (f"in {st.get('input_tokens', 0):,} (cached {st.get('cached', 0):,}), out {out_tokens:,} "
-                     f"(thinking included), tool calls {st.get('tool_calls', 0)}")
-
-
 BACKENDS = {
-    "geminicli": (geminicli_cmd, geminicli_parse),
     "agy": (gemini_cmd, gemini_parse),
     "claude": (claude_cmd, claude_parse),
     "codex": (codex_cmd, codex_parse),
