@@ -36,7 +36,7 @@ foreman watch <name> -f                                      # live progress
 foreman sessions
 ```
 
-Run long tasks in the background and read `foreman show` / `watch` instead of waiting blind. Exit codes: 0 ok · 1 failed / timed out · 3 nothing available (the report says why each candidate was skipped: use your own subagent) · 4 quota hit · 5 not signed in · 6 API not asked for · 7 names your own platform.
+Run long tasks in the background and read `foreman show` / `watch` instead of waiting blind. Exit codes: 0 ok · 1 failed / timed out · 3 nothing available (the report says why each candidate was skipped: use your own subagent) · 4 quota hit · 5 not signed in · 6 API not asked for · 7 names your own platform · 8 write scope overlaps a running task.
 
 ## Quota, accounts, availability
 
@@ -49,6 +49,24 @@ Run long tasks in the background and read `foreman show` / `watch` instead of wa
 - Naming accounts anywhere (run --use, status, usage, pause, resume, clear): three fields, each enough on its own and combinable — the platform ("agy", "gemini api"), the account's folder name (the unnamed default one is "default" / "main" / "默认"), and the platform account itself (email, the part before @, a user name or label), matched loosely in any language and phrasing: any part of it ("大概 hi", "abc 那个", "something like dfg"), a close spelling, or a glob (`hi*`, `*abcd*`); words that name nothing are ignored. Vendor words count as their platform ("gemini c 那个账号" = agy account c). Several matches are all meant. `foreman account label <platform> <folder> <name or email>` adds a name to match.
 - Looking things up ("看下额度 / 用量 / 配置"): `foreman status [who...] --quota [--json]` (per account: email, signed in or not, ready or why not, quota left in % with reset times, cooldowns, last 429 and wait, last sign-in failure, last login and the re-login date when `platforms.<p>.login_max_days` is set, pause, balance), `foreman usage [who...] [--hours N | --days N | --since DATE] [--by provider,account,model,effort,conversation] [--bucket hour|day|week] [--json]` (tokens, cache share, hours run and cost), `foreman config [dotted.key]` (every setting and whether it is yours or the default; `config <key> <value>` sets, `--unset <key>` restores, `--paths` shows where files live), `foreman tiers`, `foreman models`, `foreman account list`, `foreman sessions`.
 - Newer model versions are picked up by themselves (a family without a version = its newest); `foreman models [provider]` lists own and third-party models.
+
+## Planning parallel work: no conflicts
+
+Plan writing tasks so they never touch the same files, the way you would brief your own subagents: give each a folder or files of its own with `--writes <subfolder or glob>` (its writable folders; default: its whole folder; the temp folders always). foreman locks each writing run's scope while it runs and refuses (exit 8) a run whose scope overlaps a running one, naming the holder. When work can't be split cleanly, pick a way to keep it apart:
+- `--on-conflict wait`: queue behind the other run;
+- `--isolate worktree`: its own git worktree on branch `foreman/<name>` (from the current commit), merged back afterwards (`foreman patch <name> | git apply`, or commit there and merge);
+- `--isolate copy`: a copy of the folder (uncommitted changes included); `foreman patch <name>` gives its diff;
+- `--on-conflict isolate`: isolate only when it would clash (config `conflict.isolate` says how).
+The report flags any file written outside the run's writable folders.
+
+## Permissions and approvals
+
+What an agent may do is decided by one approval chain for every platform (config `approval.chain`, or `--approve` per run): approvers in order, each allows, denies or passes on.
+- `rules`: config `approval.allow` / `approval.deny` (`cmd:<glob>`, `edit:<glob>`, `fetch:<glob>`; risky commands like `git push`, `sudo`, `rm -rf /` are always denied), reads pass, edits inside the writable folders pass; anything else is passed on.
+- `auto`: allow, trusting the platform's sandbox for the mode. `allow` / `deny`: always.
+- `model:<request>`: a model judges it — any platform, account or model you can name (`model:sol`, `model:grok`, `model:anthropic api opus 中`).
+- `host`: you decide. The request shows in the run's live output and in `foreman approvals`; review it yourself or with your own subagent, then `foreman approve <name> <id|all> [--always]` or `foreman deny <name> <id|all> [reason]`. The user can answer the same way. Unanswered after `approval.timeout_seconds` → `on_timeout` (deny).
+Example: `--approve rules,model:sol,host`. The default chain `auto` intercepts nothing (each platform's own sandbox, as before). agy and Cursor are asked over ACP, Claude Code over its host permission prompts; Codex and Grok have no interface foreman can answer, so they run under their own sandbox and the report says so. When an agent says it needs something outside its permissions, it asks through this chain; decide it there rather than widening the run.
 
 ## Keep tasks small
 

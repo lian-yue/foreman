@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fm import accounts, apis, catalog, routing, status, store  # noqa: E402
+from fm import accounts, apis, catalog, routing, status, store, workspace  # noqa: E402
 from fm import request as req_mod  # noqa: E402
 from fm import run as runner  # noqa: E402
 from fm.providers import ACCOUNT_RE, MAIN, all_providers  # noqa: E402
@@ -121,7 +121,8 @@ def cmd_run(args):
     name = args.name or runner.unique_name(tier or spec["provider"].removesuffix("-api"))
     job = argparse.Namespace(mode=args.mode, cd=str(Path(args.cd).expanduser().resolve()), add_dir=args.add_dir,
                              image=args.image, schema=args.schema, resume=None, quiet=args.quiet,
-                             oneshot=args.oneshot, files=args.file,
+                             oneshot=args.oneshot, files=args.file, approve=args.approve, writes=args.writes,
+                             allow_rules=[],
                              timeout=args.timeout or (config.get("tier_timeout_seconds", {}).get(tier) if tier else
                                                       int(config.get("default_timeout_seconds", 1800))))
     if not Path(job.cd).is_dir():
@@ -129,7 +130,18 @@ def cmd_run(args):
     if not args.quiet:
         print(f"started: {name}  (watch: foreman watch {name} · conversation: foreman show {name})",
               file=sys.stderr, flush=True)
-    out, tried = runner.run_task(config, job, cands, prompt, name, quiet=args.quiet)
+    job.copy_ignore = (config.get("conflict") or {}).get("copy_ignore")
+    note, err = workspace.acquire(config, job, name, args.on_conflict, args.isolate, job.timeout,
+                                  lambda m: print(m, file=sys.stderr, flush=True))
+    if err:
+        die(err, workspace.EXIT_CONFLICT)
+    runner.note_session(name, approve=args.approve, writes=args.writes, cd=job.cd,
+                        isolation=getattr(job, "isolation", None))
+    try:
+        out, tried = runner.run_task(config, job, cands, prompt, name, quiet=args.quiet)
+    finally:
+        workspace.unlock(name)
+    _notes(out, job, note)
     runner.report(out, tried, name, job, store.load_state())
     if args.out and out and out.res.final:
         Path(args.out).expanduser().write_text(out.res.final)
@@ -157,12 +169,39 @@ def cmd_send(args):
     cand = routing.Candidate(p, rec["account"], rec["model"], rec["effort"], (0, 0), exact=True)
     job = argparse.Namespace(mode=args.mode or rec.get("mode", "write"), cd=rec["cd"], add_dir=None, image=None,
                              schema=None, resume="history" if oneshot else rec["session"], quiet=args.quiet,
-                             oneshot=oneshot, files=args.file, timeout=args.timeout)
+                             oneshot=oneshot, files=args.file, timeout=args.timeout,
+                             approve=args.approve or rec.get("approve"), writes=rec.get("writes"), allow_rules=[])
     if p.name == "grok" and job.mode != rec.get("mode", "write"):
         die(f"grok keeps a conversation's sandbox ({rec.get('mode')}); start a new run for --mode {job.mode}")
-    out, tried = runner.run_task(config, job, [cand], prompt, args.name, quiet=args.quiet, follow_up=True)
+    note, err = workspace.acquire(config, job, args.name, args.on_conflict, None, job.timeout,
+                                  lambda m: print(m, file=sys.stderr, flush=True))
+    if err:
+        die(err, workspace.EXIT_CONFLICT)
+    try:
+        out, tried = runner.run_task(config, job, [cand], prompt, args.name, quiet=args.quiet, follow_up=True)
+    finally:
+        workspace.unlock(args.name)
+    _notes(out, job, note)
     runner.report(out, tried, args.name, job, store.load_state())
     sys.exit(runner.exit_code(out))
+
+
+def _notes(out, job, note):
+    """Where it worked (isolation) and writes outside its writable folders, for the report."""
+    if not out:
+        return
+    if note:
+        out.cand.notes.append(note)
+    stray = workspace.outside_scope(job, out.changed) if out.changed and job.mode != "read" else []
+    if stray:
+        out.cand.notes.append("WROTE OUTSIDE ITS WRITABLE FOLDERS: " + ", ".join(stray[:20]))
+
+
+def cmd_patch(args):
+    rec = runner.load_sessions().get(args.name)
+    if not rec or not rec.get("isolation"):
+        die(f"'{args.name}' did not run isolated (no worktree or copy)")
+    sys.stdout.write(workspace.patch(rec))
 
 
 def cmd_show(args):
@@ -639,6 +678,24 @@ def cmd_balance(args):
           f"stops below ${float(config.get('budget_reserve_usd', 5)):.0f}")
 
 
+# ---------------------------------------------------------------- approvals
+
+def cmd_approvals(args):
+    from fm import approval
+    items = approval.pending(args.name)
+    if not items:
+        print("no pending approvals")
+    for e in items:
+        print(f"{e['run']} #{e['id']}  {e['kind']}: {e['subject']}   (asked {e['asked'][11:19]})")
+
+
+def cmd_decide(args):
+    from fm import approval
+    done = approval.answer(args.name, args.id, "allow" if args.allow else "deny", " ".join(args.reason or []),
+                           always=getattr(args, "always", False))
+    print(("allowed" if args.allow else "denied") + f": {args.name} " + (", ".join(f"#{i}" for i in done) or "nothing pending"))
+
+
 # ---------------------------------------------------------------- pause / clear
 
 def _targets(words):
@@ -749,6 +806,13 @@ def main():
     r.add_argument("--exclude", help="comma list of providers / provider/account / models to skip")
     r.add_argument("--user-asked", action="store_true", help="required for a named API run")
     r.add_argument("--oneshot", action="store_true", help="APIs: one text answer, no tools")
+    r.add_argument("--approve", help="approval chain for this run, e.g. rules,model:sol,host (default: config "
+                                     "approval.chain); approvers: rules auto allow deny host model:<request>")
+    r.add_argument("--isolate", choices=["worktree", "copy"], help="run in its own git worktree/branch or a copy")
+    r.add_argument("--on-conflict", choices=["refuse", "wait", "isolate"],
+                   help="when its write scope overlaps a running task (default: config conflict.on_conflict = refuse)")
+    r.add_argument("--writes", action="append", help="extra folders/globs the agent may write without asking "
+                                                       "(its folder and the temp folders always)")
     r.add_argument("--file", action="append", help="one-shot API: attach a file's text")
     r.add_argument("--out", help="also save the answer to this file")
     r.set_defaults(fn=cmd_run)
@@ -761,7 +825,26 @@ def main():
     sd.add_argument("--mode", choices=["read", "write", "full"])
     sd.add_argument("--timeout", type=int, default=1800)
     sd.add_argument("--quiet", action="store_true")
+    sd.add_argument("--approve", help="approval chain for this turn (default: the conversation's)")
+    sd.add_argument("--on-conflict", choices=["refuse", "wait", "isolate"])
     sd.set_defaults(fn=cmd_send)
+    pt = sub.add_parser("patch", help="the changes of an isolated run (worktree or copy) as a diff")
+    pt.add_argument("name")
+    pt.set_defaults(fn=cmd_patch)
+    ap_ = sub.add_parser("approvals", help="permission requests waiting for an answer")
+    ap_.add_argument("name", nargs="?")
+    ap_.set_defaults(fn=cmd_approvals)
+    ok_ = sub.add_parser("approve", help="allow a waiting request: approve <run> <id|all> [--always]")
+    ok_.add_argument("name")
+    ok_.add_argument("id")
+    ok_.add_argument("reason", nargs="*")
+    ok_.add_argument("--always", action="store_true", help="also allow the same request again in this run")
+    ok_.set_defaults(fn=cmd_decide, allow=True)
+    no_ = sub.add_parser("deny", help="deny a waiting request: deny <run> <id|all> [reason]")
+    no_.add_argument("name")
+    no_.add_argument("id")
+    no_.add_argument("reason", nargs="*")
+    no_.set_defaults(fn=cmd_decide, allow=False)
 
     sh = sub.add_parser("show", help="read a conversation (every turn: request, steps, answer)")
     sh.add_argument("name")

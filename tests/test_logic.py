@@ -112,6 +112,43 @@ class ReviewRegressions(unittest.TestCase):
         status.clear_cooldowns("agy/r")
 
 
+class ApprovalsAndScopes(unittest.TestCase):
+    def job(self, **kw):
+        import argparse
+        base = dict(cd="/repo", mode="write", writes=None, add_dir=None, approve=None, allow_rules=[], run_name="t")
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def test_rules(self):
+        from fm import approval
+        R = approval.Request
+        j = self.job(writes=["pkg/x"])
+        self.assertEqual(approval.by_rules({}, j, R("execute", "", command="git push origin main"))[0], "deny")
+        self.assertEqual(approval.by_rules({}, j, R("edit", "", paths=["pkg/x/a.go"]))[0], "allow")
+        self.assertEqual(approval.by_rules({}, j, R("edit", "", paths=["/tmp/scratch"]))[0], "allow")
+        self.assertIsNone(approval.by_rules({}, j, R("edit", "", paths=["pkg/y/b.go"]))[0])     # passed on
+        self.assertEqual(approval.by_rules({}, self.job(mode="read"), R("edit", "", paths=["a"]))[0], "deny")
+        cfg = {"approval": {"allow": ["cmd:go test *"]}}
+        self.assertEqual(approval.by_rules(cfg, j, R("execute", "", command="go test ./..."))[0], "allow")
+
+    def test_chain_order_and_end(self):
+        from fm import approval
+        said = []
+        req = approval.Request("execute", "", command="make build")
+        ok, who, _ = approval.decide({}, self.job(approve="rules,allow"), req, "t", said.append)
+        self.assertEqual((ok, who), (True, "allow"))
+        ok, who, _ = approval.decide({}, self.job(approve="rules"), req, "t", said.append)
+        self.assertEqual((ok, who), (False, "end of chain"))
+        self.assertFalse(approval.intercepts({}, self.job()))                      # default: auto only
+
+    def test_scope_overlap(self):
+        from fm import workspace
+        self.assertTrue(workspace._overlap("/r/a", "/r/a/b"))
+        self.assertTrue(workspace._overlap("/r", "/r/a"))
+        self.assertFalse(workspace._overlap("/r/a", "/r/ab"))
+        self.assertEqual(workspace.scope_of(self.job(cd="/r", writes=["src/**/*.go"])), [str(Path("/r/src").resolve())])
+
+
 class Requests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

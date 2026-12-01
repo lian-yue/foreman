@@ -1,0 +1,212 @@
+"""Approvals: one chain decides every permission request an agent raises (run this command, edit
+this file, fetch this URL), whatever platform it runs on.
+
+The chain is a list of approvers tried in order (config "approval.chain", or --approve per run); each
+says allow, deny, or passes the request on:
+  rules          the rule lists (config "approval.allow" / "approval.deny"); reads pass; edits inside
+                 the writable folders (the run's folder, --writes / --add-dir, the temp folders) pass;
+                 anything else is passed on, not refused
+  auto           allow, relying on the platform's own sandbox for the run's mode
+  allow / deny   always
+  model:<words>  ask a model (any platform, account or model a request can name: "model:sol",
+                 "model:grok", "model:anthropic api opus 中") for allow / deny / unsure
+  host           queue it for the host agent (or the user): `foreman approvals`, then
+                 `foreman approve <name> <id>` / `foreman deny ...`; the host may review it itself or
+                 with its own subagent. Unanswered within approval.timeout_seconds -> on_timeout.
+Nothing decided at the end of the chain is denied. A chain that is just ["auto"] intercepts
+nothing: the platform's sandbox alone governs the run, as without approvals.
+"""
+import fnmatch
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import store
+
+DEFAULT_DENY = ("cmd:git push*", "cmd:*git push *", "cmd:rm -rf /*", "cmd:sudo *", "cmd:*curl *| *sh*",
+                "cmd:*mkfs*", "cmd:*dd if=*of=/dev/*")
+
+
+@dataclass
+class Request:
+    """One permission request, in one shape for every platform."""
+    kind: str                   # execute | edit | read | fetch | other
+    title: str                  # what it wants, one line
+    command: str = ""           # for execute
+    paths: list = field(default_factory=list)
+    raw: dict = field(default_factory=dict)
+
+    def subject(self):
+        return self.command if self.kind == "execute" else (", ".join(self.paths) or self.title)
+
+
+def chain_of(config, job):
+    chain = getattr(job, "approve", None) or (config.get("approval") or {}).get("chain") or ["auto"]
+    return [c.strip() for c in (chain.split(",") if isinstance(chain, str) else chain) if c.strip()]
+
+
+def intercepts(config, job):
+    """Whether the run needs its permission requests (anything but a bare auto chain)."""
+    return chain_of(config, job) != ["auto"]
+
+
+def _match(pattern, req, scope):
+    kind, _, glob = pattern.partition(":")
+    if not glob:
+        kind, glob = "any", pattern
+    want = {"cmd": "execute", "exec": "execute"}.get(kind, kind)       # cmd:<glob> is about commands
+    if want != "any" and want != req.kind:
+        return False
+    subjects = [req.command] if req.kind == "execute" else (req.paths or [req.title])
+    return any(fnmatch.fnmatch(s, glob) for s in subjects if s)
+
+
+def writable_roots(job):
+    """Where a run may write without asking anyone: the folders it was given to write (--writes,
+    relative to its folder: often just a subfolder) or else its whole folder, plus --add-dir folders
+    and the temp folders. Anything else goes up the chain; it is not refused outright."""
+    import tempfile
+    given = getattr(job, "writes", None) or []
+    roots = [Path(job.cd) / w if not os.path.isabs(w) else Path(w) for w in given] or [Path(job.cd)]
+    roots += [Path(job.cd) / d if not os.path.isabs(d) else Path(d) for d in getattr(job, "add_dir", None) or []]
+    roots += [Path(tempfile.gettempdir()), Path("/tmp"), Path(os.environ.get("TMPDIR") or tempfile.gettempdir())]
+    return [r.resolve() for r in roots]
+
+
+def _writable(path, job):
+    p = Path(path) if os.path.isabs(path) else Path(job.cd) / path
+    p = p.resolve()
+    for root in writable_roots(job):
+        if any(ch in str(root) for ch in "*?["):
+            if fnmatch.fnmatch(str(p), str(root)):
+                return True
+        elif p == root or root in p.parents:
+            return True
+    return False
+
+
+def by_rules(config, job, req):
+    """Deny rules first; reads pass; edits inside the writable roots pass; allow rules; anything else
+    is passed on to the next approver (an agent that needs more says so, and the chain answers)."""
+    rules = (config.get("approval") or {})
+    for pat in list(rules.get("deny", [])) + list(DEFAULT_DENY):
+        if _match(pat, req, job):
+            return "deny", f"rule deny {pat}"
+    if req.kind == "read":
+        return "allow", "reading"
+    if req.kind == "edit" and job.mode == "read":
+        return "deny", "read-only run"
+    if req.kind == "edit" and req.paths and job.mode != "read" and all(_writable(p, job) for p in req.paths):
+        return "allow", "inside the writable folders"
+    for pat in list(rules.get("allow", [])) + list(getattr(job, "allow_rules", None) or []):
+        if _match(pat, req, job):
+            return "allow", f"rule allow {pat}"
+    return None, None
+
+
+def by_model(config, job, req, words):
+    """Ask a model through foreman itself (read-only, one answer) for allow / deny / unsure."""
+    brief = (f"You review one permission request from a coding agent working in {job.cd}"
+             f"{' (write scope: ' + ', '.join(job.writes) + ')' if getattr(job, 'writes', None) else ''}, "
+             f"mode {job.mode}. Its task: {one(getattr(job, 'task_summary', ''), 600)}\n\n"
+             f"Request: {req.kind}: {req.subject()}\n\n"
+             "Allow what the task plainly needs and is safe; deny anything destructive, outside the folder "
+             "or scope, publishing, credential access or network use the task doesn't need. Answer ONLY a "
+             'JSON object: {"decision": "allow" | "deny" | "unsure", "reason": "<one line>"}')
+    cmd = [sys.executable, str(Path(__file__).resolve().parent.parent / "foreman.py"), "run", "--use", words,
+           "--mode", "read", "--quiet", "--timeout", "180", "-C", job.cd, "--approve", "auto"]
+    if "api" in words.lower().split():
+        cmd += ["--oneshot", "--user-asked"]
+    try:
+        r = subprocess.run(cmd + [brief], capture_output=True, text=True, timeout=240)
+        text = r.stdout.strip()
+        obj = json.loads(text[text.index("{"):text.rindex("}") + 1])
+        decision = str(obj.get("decision", "")).lower()
+        if decision in ("allow", "deny"):
+            return decision, f"{words}: {one(obj.get('reason', ''), 160)}"
+    except (ValueError, subprocess.TimeoutExpired, OSError):
+        pass
+    return None, None
+
+
+def by_host(config, job, req, run_name, echo):
+    """Queue it; wait for `foreman approve` / `foreman deny` (by the host agent or the user)."""
+    q = store.DATA_DIR / "approvals" / run_name
+    q.mkdir(parents=True, exist_ok=True)
+    rid = f"{len(list(q.glob('*.json'))) + 1}"
+    entry = {"id": rid, "run": run_name, "kind": req.kind, "subject": req.subject(), "title": req.title,
+             "asked": store.stamp(store.now()), "decision": None}
+    store.write_atomic(q / f"{rid}.json", json.dumps(entry, indent=1, ensure_ascii=False))
+    echo(f"APPROVAL NEEDED #{rid}: {req.kind}: {one(req.subject(), 200)}  ->  foreman approve {run_name} {rid}"
+         f"  |  foreman deny {run_name} {rid}")
+    settings = config.get("approval") or {}
+    deadline = time.time() + float(settings.get("timeout_seconds", 600))
+    while time.time() < deadline:
+        cur = store.read_json(q / f"{rid}.json", entry)
+        if cur.get("decision") in ("allow", "deny"):
+            if cur.get("always") and cur["decision"] == "allow":
+                rules = list(getattr(job, "allow_rules", None) or [])
+                rules.append(f"{'cmd' if req.kind == 'execute' else req.kind}:{req.subject()}")
+                job.allow_rules = rules
+            return cur["decision"], f"host: {cur.get('reason') or cur['decision']}"
+        time.sleep(1)
+    out = settings.get("on_timeout", "deny")
+    store.write_atomic(q / f"{rid}.json", json.dumps(dict(entry, decision=out, reason="timed out"), indent=1))
+    return out, "host: no answer in time"
+
+
+def decide(config, job, req, run_name, echo):
+    """(allow?, who decided, why) for one request, walking the chain."""
+    for approver in chain_of(config, job):
+        if approver == "auto" or approver == "allow":
+            decision, why = "allow", approver
+        elif approver == "deny":
+            decision, why = "deny", "deny"
+        elif approver == "rules":
+            decision, why = by_rules(config, job, req)
+        elif approver.startswith("model:"):
+            decision, why = by_model(config, job, req, approver[len("model:"):].strip())
+        elif approver == "host":
+            decision, why = by_host(config, job, req, run_name, echo)
+        else:
+            decision, why = None, None
+        if decision:
+            echo(f"{'allowed' if decision == 'allow' else 'DENIED'} ({approver}): {req.kind}: {one(req.subject(), 160)}"
+                 + (f" - {why}" if why and why != approver else ""))
+            return decision == "allow", approver, why
+    echo(f"DENIED (end of chain): {req.kind}: {one(req.subject(), 160)}")
+    return False, "end of chain", "no approver allowed it"
+
+
+def pending(run_name=None):
+    root = store.DATA_DIR / "approvals"
+    out = []
+    for f in sorted(root.glob(f"{run_name or '*'}/*.json")) if root.is_dir() else []:
+        e = store.read_json(f, {})
+        if e.get("decision") is None:
+            out.append(e)
+    return out
+
+
+def answer(run_name, rid, decision, reason="", always=False):
+    q = store.DATA_DIR / "approvals" / run_name
+    ids = [e["id"] for e in pending(run_name)] if rid == "all" else [rid]
+    done = []
+    for i in ids:
+        f = q / f"{i}.json"
+        e = store.read_json(f, None)
+        if not e or e.get("decision") is not None:
+            continue
+        e.update(decision=decision, reason=reason, always=always, answered=store.stamp(store.now()))
+        store.write_atomic(f, json.dumps(e, indent=1, ensure_ascii=False))
+        done.append(i)
+    return done
+
+
+def one(text, limit):
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit] + "…"
