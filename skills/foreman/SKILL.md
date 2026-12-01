@@ -36,7 +36,7 @@ foreman watch <name> -f                                      # live progress
 foreman sessions
 ```
 
-Run long tasks in the background and read `foreman show` / `watch` instead of waiting blind. Exit codes: 0 ok · 1 failed / timed out · 3 nothing available (the report says why each candidate was skipped: use your own subagent) · 4 quota hit · 5 not signed in · 6 API not asked for · 7 names your own platform · 8 write scope overlaps a running task (with --on-conflict refuse, or wait that ran out of time).
+Run long tasks in the background and read `foreman show` / `watch` instead of waiting blind. To add something while it runs, `foreman send <name> "..."` hands it over at its next point (Codex: inside the current turn; agy, Claude Code and plain runs: right after the current turn, same conversation); `--now` interrupts the current turn and takes the message at once. Exit codes: 0 ok · 1 failed / timed out · 3 nothing available (the report says why each candidate was skipped: use your own subagent) · 4 quota hit · 5 not signed in · 6 API not asked for · 7 names your own platform · 8 write scope overlaps a running task (with --on-conflict refuse, or wait that ran out of time).
 
 ## Quota, accounts, availability
 

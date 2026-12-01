@@ -163,6 +163,16 @@ class ApprovalsAndScopes(unittest.TestCase):
         self.assertEqual(workspace.scope_of(self.job(cd="/r", writes=["src/**/*.go"])), [str(Path("/r/src").resolve())])
 
 
+class Inbox(unittest.TestCase):
+    def test_messages_taken_once_in_order(self):
+        from fm import inbox
+        inbox.put("ib", "first")
+        inbox.put("ib", "second", now=True)
+        self.assertEqual([m["text"] for m in inbox.waiting("ib", now_only=True)], ["second"])
+        self.assertEqual(inbox.joined(inbox.take("ib")), "first\n\nsecond")
+        self.assertEqual(inbox.take("ib"), [])
+
+
 class Requests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -166,7 +166,17 @@ def cmd_send(args):
     if not rec:
         die(f"no conversation named '{args.name}' (see `foreman sessions`)")
     if runner.is_running(rec):
-        die(f"'{args.name}' is still running; follow it with `foreman watch {args.name} -f` and send when it ends")
+        # Running: hand the message to it. Default: at its next point (Codex: inside the current turn;
+        # others: right after the current turn, same conversation). --now: interrupt and take it now.
+        prompt = runner.read_prompt(args.prompt, args.prompt_file)
+        if not prompt:
+            die("no message given (pass text or pipe stdin)")
+        from fm import inbox
+        inbox.put(args.name, prompt, now=args.now)
+        print(f"sent to running '{args.name}' " + ("now (its current turn is interrupted)" if args.now else
+              "for its next point (Codex: in the current turn; others: right after it)")
+              + f"; follow it with foreman watch {args.name} -f")
+        return
     p = provider_or_die(providers, rec["provider"])
     oneshot = rec.get("mode") == "oneshot"
     if not Path(rec["cd"]).is_dir():
@@ -1015,6 +1025,8 @@ def main():
     sd.add_argument("--timeout", type=int, default=1800)
     sd.add_argument("--quiet", action="store_true")
     sd.add_argument("--approve", help="approval chain for this turn (default: the conversation's)")
+    sd.add_argument("--now", action="store_true", help="the conversation is running: interrupt its current turn "
+                                                       "and take this message at once (default: at its next point)")
     sd.add_argument("--on-conflict", choices=["allow", "refuse", "wait", "isolate"])
     sd.set_defaults(fn=cmd_send)
     pt = sub.add_parser("patch", help="the changes of an isolated run (worktree or copy) as a diff")

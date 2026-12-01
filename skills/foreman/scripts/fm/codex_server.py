@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import approval
+from . import approval, inbox
 from .acp import Client
 from .backends import Result, one_line
 from .store import now
@@ -136,23 +136,38 @@ def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
         on_session(tid)
         say(f"started over codex app-server: {model} / {job.effort} / {job.mode} / approvals: "
             f"{' > '.join(approval.chain_of(config, job))}")
-        turn = {"threadId": tid, "input": [{"type": "text", "text": prompt}], "effort": job.effort, "model": model}
-        if job.schema:
-            turn["outputSchema"] = json.loads(open(job.schema).read())
-        started_turn = client.call("turn/start", turn, timeout=120)
-        turn_id = (started_turn.get("turn") or {}).get("id") or started_turn.get("turnId")
-        deadline = time.time() + job.timeout if job.timeout else None
-        while not done.wait(1):
-            if client.eof.is_set():
-                res.errors.append("codex app-server exited before the turn completed")
-                break
-            if deadline and time.time() > deadline:
-                timed_out = True
-                try:
-                    client.call("turn/interrupt", {"threadId": tid, "turnId": turn_id}, timeout=20)
-                except (RuntimeError, TimeoutError, OSError):
-                    pass
-                break
+        text, deadline = prompt, (time.time() + job.timeout if job.timeout else None)
+        while text is not None:                   # one turn per message: the prompt, then anything sent "now"
+            done.clear()
+            state.update(status=None, error=None)
+            turn = {"threadId": tid, "input": [{"type": "text", "text": text}], "effort": job.effort, "model": model}
+            if job.schema:
+                turn["outputSchema"] = json.loads(open(job.schema, encoding="utf-8").read())
+            started_turn = client.call("turn/start", turn, timeout=120)
+            turn_id = (started_turn.get("turn") or {}).get("id") or started_turn.get("turnId")
+            text, carry = None, []
+            while not done.wait(1):
+                if client.eof.is_set():
+                    res.errors.append("codex app-server exited before the turn completed")
+                    break
+                for msg in inbox.take(job.run_name):
+                    say("you: " + one_line(msg["text"], 300) + (" (now: interrupting)" if msg.get("now") else ""))
+                    if msg.get("now"):
+                        carry.append(msg)
+                        client.call("turn/interrupt", {"threadId": tid, "turnId": turn_id}, timeout=20)
+                    else:                         # next step: into the running turn
+                        client.call("turn/steer", {"threadId": tid, "expectedTurnId": turn_id,
+                                                   "input": [{"type": "text", "text": msg["text"]}]}, timeout=20)
+                if deadline and time.time() > deadline:
+                    timed_out = True
+                    try:
+                        client.call("turn/interrupt", {"threadId": tid, "turnId": turn_id}, timeout=20)
+                    except (RuntimeError, TimeoutError, OSError):
+                        pass
+                    break
+            carry += inbox.take(job.run_name) if not timed_out and not client.eof.is_set() else []
+            if carry:
+                text = inbox.joined(carry)        # a new turn for what came in after or interrupted this one
         res.final = state["answer"].strip()
         if state["status"] not in (None, "completed"):
             err = state["error"] or {}
