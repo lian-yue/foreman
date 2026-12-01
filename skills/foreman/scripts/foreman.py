@@ -6,6 +6,8 @@ or an API, and get one clean report back, the way a subagent would return.
   send      continue a conversation by name;  show: read it;  watch: follow its progress
   resolve   turn a request into provider / accounts / model / effort (or "use your own subagent")
   status    providers, accounts, quota, cooldowns, balances, pauses (cached; --refresh checks now)
+  usage     tokens and cost per provider / account / model over the last N hours
+  config    every setting and where it comes from; set / unset your own; --paths
   models    model lists (cached);  refresh: forget the status cache so everything is checked again
   account   list / add / login / remove / order / priority / label
   key       store an API key (read from stdin);  balance: state an API balance
@@ -307,6 +309,112 @@ def cmd_tiers(args):
         print(f"{tier}: " + "  >  ".join(" = ".join(c.label() for c in g) for g in groups))
 
 
+def cmd_usage(args):
+    """Tokens and cost of foreman's runs in a time window, per provider / account / model."""
+    from datetime import timedelta
+    cut = store.now() - timedelta(hours=args.hours)
+    rows = {}
+    try:
+        lines = runner.USAGE_FILE.read_text().splitlines()
+    except FileNotFoundError:
+        lines = []
+    for line in lines:
+        try:
+            u = json.loads(line)
+        except ValueError:
+            continue
+        if store.parse_time(u["at"]) < cut or (args.provider and u["provider"] != args.provider):
+            continue
+        key = (u["provider"], u["account"], u.get("model") or "?") if not args.by_provider else (u["provider"], "", "")
+        r = rows.setdefault(key, {"runs": 0, "in": 0, "cached": 0, "out": 0, "usd": 0.0, "billed": u.get("billed")})
+        tk = u.get("tokens") or {}
+        r["runs"] += 1
+        r["in"] += tk.get("input", 0)
+        r["cached"] += tk.get("cached_input", 0)
+        r["out"] += tk.get("output", 0)
+        r["usd"] += u.get("usd") or 0
+    M = lambda n: f"{n / 1e6:,.2f}M"
+    print(f"last {args.hours:g}h (since {cut:%m-%d %H:%M}); USD is the real spend for APIs, the API-price "
+          f"equivalent for subscription platforms")
+    print(f"{'provider':<14}{'account':<10}{'model':<28}{'runs':>5}{'input':>11}{'cache%':>8}{'output':>10}{'USD':>10}")
+    tot = {"runs": 0, "in": 0, "cached": 0, "out": 0, "usd": 0.0}
+    for (p, a, m), r in sorted(rows.items(), key=lambda kv: -(kv[1]["in"] + kv[1]["out"])):
+        print(f"{p:<14}{a:<10}{m[:27]:<28}{r['runs']:>5}{M(r['in']):>11}{100 * r['cached'] / max(r['in'], 1):>7.1f}%"
+              f"{M(r['out']):>10}{r['usd']:>9.2f}{'' if r['billed'] else '~'}")
+        for k in tot:
+            tot[k] += r[k]
+    print(f"{'TOTAL':<52}{tot['runs']:>5}{M(tot['in']):>11}{100 * tot['cached'] / max(tot['in'], 1):>7.1f}%"
+          f"{M(tot['out']):>10}{tot['usd']:>9.2f}")
+    print("(~ = API-price equivalent, not billed; quota left per account: foreman status --quota)")
+
+
+def _config_get(obj, path):
+    for part in [p for p in path.split(".") if p]:
+        if not isinstance(obj, dict) or part not in obj:
+            raise KeyError(path)
+        obj = obj[part]
+    return obj
+
+
+def cmd_config(args):
+    """Settings: the effective value (your config.json over defaults.json), where it comes from,
+    and setting / unsetting your own value."""
+    if args.paths:
+        print(f"config (yours):   {store.CONFIG_FILE}\ndefaults:         {store.DEFAULTS_FILE}\n"
+              f"data (keys, balances, sessions, runs, account homes): {store.DATA_DIR}\n"
+              f"status cache:     {store.CACHE_FILE}")
+        return
+    if args.unset:
+        def drop(c):
+            parts = args.unset.split(".")
+            obj = c
+            for part in parts[:-1]:
+                obj = obj.get(part, {})
+            obj.pop(parts[-1], None)
+        store.update_config(drop)
+        print(f"{args.unset}: back to the default")
+        return
+    if args.key and args.value is not None:
+        try:
+            value = json.loads(args.value)
+        except ValueError:
+            value = args.value                  # a bare word is a string
+        def put(c):
+            parts = args.key.split(".")
+            obj = c
+            for part in parts[:-1]:
+                obj = obj.setdefault(part, {})
+            obj[parts[-1]] = value
+        store.update_config(put)
+        print(f"{args.key} = {json.dumps(value, ensure_ascii=False)}  (in {store.CONFIG_FILE})")
+        return
+    config = store.load_config()
+    mine = store.read_json(store.CONFIG_FILE, {})
+    try:
+        value = _config_get(config, args.key or "")
+    except KeyError:
+        die(f"no setting '{args.key}' (see `foreman config`)")
+    try:
+        _config_get(mine, args.key or "")
+        source = "yours" if args.key else "yours over defaults"
+    except KeyError:
+        source = "default"
+    if not args.key:
+        print(f"# effective settings ({store.CONFIG_FILE} over {store.DEFAULTS_FILE})")
+        print("# your own values: " + (", ".join(_flat_keys(mine)) or "none"))
+    else:
+        print(f"# {args.key}: {source}")
+    print(json.dumps(value, indent=1, ensure_ascii=False))
+
+
+def _flat_keys(obj, prefix=""):
+    out = []
+    for k, v in obj.items():
+        path = f"{prefix}{k}"
+        out += _flat_keys(v, path + ".") if isinstance(v, dict) and v else [path]
+    return out
+
+
 # ---------------------------------------------------------------- accounts, keys, balances
 
 def cmd_account(args):
@@ -558,6 +666,17 @@ def main():
     rf = sub.add_parser("refresh", help="forget the status cache (all, or one provider's model list)")
     rf.add_argument("provider", nargs="?")
     rf.set_defaults(fn=cmd_refresh)
+    us = sub.add_parser("usage", help="tokens and cost of foreman's runs (default: last 24 h)")
+    us.add_argument("provider", nargs="?")
+    us.add_argument("--hours", type=float, default=24)
+    us.add_argument("--by-provider", action="store_true")
+    us.set_defaults(fn=cmd_usage)
+    cf = sub.add_parser("config", help="show settings (all, or one dotted key), set or unset your own value")
+    cf.add_argument("key", nargs="?", help="dotted path, e.g. cache_ttl_minutes, tiers.medium, accounts.agy")
+    cf.add_argument("value", nargs="?", help="new value (JSON, or a bare string)")
+    cf.add_argument("--unset", metavar="KEY", help="drop your own value: back to the default")
+    cf.add_argument("--paths", action="store_true", help="where config, data and cache live")
+    cf.set_defaults(fn=cmd_config)
     t = sub.add_parser("tiers", help="the routing table per tier")
     t.set_defaults(fn=cmd_tiers)
 

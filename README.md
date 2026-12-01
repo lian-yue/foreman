@@ -42,7 +42,8 @@ F="python3 skills/foreman/scripts/foreman.py"
 $F run --tier medium -C /abs/repo "fix the failing test in pkg/x; end with the diff summary and test output"
 $F run --use "agy c neon 高" --mode read "review pkg/y for races"
 $F send <name> "also add a regression test";  $F show <name>
-$F status --quota;  $F tiers;  $F models agy
+$F status --quota;  $F usage --hours 48;  $F config tiers.medium;  $F config cache_ttl_minutes 30;  $F config --paths
+$F tiers;  $F models agy;  $F sessions
 $F account add agy d;  $F account login agy d;  $F account order agy c,main
 echo "$KEY" | $F key openai-api work;  $F balance openai-api 50 --account work
 $F pause cursor;  $F resume cursor;  $F clear agy/b

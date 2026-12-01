@@ -355,6 +355,28 @@ def after_quota(config, out):
     return f"{c.key} cooling down until {until:%m-%d %H:%M} ({how}); checked again within the TTL"
 
 
+# ---------------------------------------------------------------- usage log
+
+USAGE_FILE = store.DATA_DIR / "usage.jsonl"
+
+
+def record_usage(config, out, name):
+    """One line per attempt in data/usage.jsonl: when, who, which model, tokens, cost (API cost is
+    the real spend; for subscription platforms it is the API-price equivalent, for comparison)."""
+    tk = out.res.tokens
+    if not tk and out.kind not in ("ok", "failed", "timeout"):
+        return
+    cost = out.cost if out.cost is not None else (apis.estimate_cost(config, out.model or "", tk) if tk else None)
+    line = {"at": store.stamp(store.now()), "provider": out.cand.provider.name, "account": out.cand.account,
+            "model": out.model, "effort": out.effort, "kind": out.kind, "seconds": round(out.elapsed, 1),
+            "conversation": name, "tokens": tk, "usd": round(cost, 6) if cost else None,
+            "billed": out.cand.provider.kind == "api"}
+    USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(USAGE_FILE, "a") as f:
+        store.lock_file(f)
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+
 # ---------------------------------------------------------------- the task
 
 def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
@@ -381,6 +403,7 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
             out = attempt(config, job, cand, model, effort, name, prompt)
             if out.cost:
                 apis.record_spend(cand.provider.name, cand.account, out.cost)
+            record_usage(config, out, name)
             if out.kind in ("quota", "auth", "setup") and not follow_up:
                 if out.kind == "quota":
                     note = after_quota(config, out)

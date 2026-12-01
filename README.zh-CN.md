@@ -18,6 +18,8 @@ foreman 让编码智能体像派活给自己的 subagent 一样，把任务交�
 - **实时输出**：任务运行时每一步（执行的命令、智能体说的话、错误）实时打印到 stderr，终端或智能体的命令面板里直接能看到。
 - **账号尽量共用配置**：开关 `share_main_setup` 默认开，额外账号通过链接尽量共用主账号的配置、插件、skills、规则和 MCP 设置；登录凭证和聊天记录始终各自独立。关掉（全局，或 `foreman account share <平台> <名字> off` 单个账号）就是完全独立的目录。
 
+- **随时查看**：`status --quota` 看各账号登录、剩余额度、冷却、余额和暂停；`usage --hours 48` 看各平台 / 账号 / 模型的 token 和费用；`config [键]` 看任一设置及它来自默认值还是你的配置，`config <键> <值>` 修改、`--unset` 恢复默认、`--paths` 看文件位置；另有 `tiers`、`models`、`account list`、`sessions`。
+
 安装、用法、配置位置和代码结构见 [README.md](README.md)；智能体读的是 [skills/foreman/SKILL.md](skills/foreman/SKILL.md)。
 
 ## 许可
