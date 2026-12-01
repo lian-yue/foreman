@@ -9,6 +9,7 @@ the account's label; for platforms that don't (agy), the user gives it once. A r
 account by its name, its email or part of either ("agy c", "agy gglianyue"); every account it
 matches may be used.
 """
+import difflib
 import fnmatch
 import re
 
@@ -41,20 +42,12 @@ def label(name, rec):
 
 
 DEFAULT_WORDS = ("main", "default", "默认", "主", "主账号", "默认账号")
-_PHRASES = ((re.compile(r"(\S+?)\s*(?:开头|打头|起头)"), "{}*"), (re.compile(r"(\S+?)\s*(?:结尾|结束)"), "*{}"),
-            (re.compile(r"(?:包含|含有)\s*(\S+)"), "*{}*"), (re.compile(r"\bstarts?\s+with\s+(\S+)", re.I), "{}*"),
-            (re.compile(r"\bends?\s+with\s+(\S+)", re.I), "*{}"), (re.compile(r"\bcontains?\s+(\S+)", re.I), "*{}*"))
-
-
 def patterns(text):
-    """Account words from free text: plain words, globs (hi*, *abcd*, *dfg) and phrases anywhere in
-    it ("hi 开头", "包含 abcd", "dfg 结尾", "starts with hi") turned into globs."""
-    out = []
-    for rx, fmt in _PHRASES:
-        for m in rx.finditer(text):
-            out.append(fmt.format(m.group(1).strip().lower()))
-        text = rx.sub(" ", text)
-    return out + [w.lower() for w in re.split(r"[\s,，;；]+", text) if w]
+    """The words of free text that may name an account, in any language and any phrasing: runs of
+    letters/digits/email characters (globs like hi* or *abcd* kept), and runs of other scripts
+    (中文, 日本語...) as their own words. Words that name nothing ("大概", "那个", "like") simply
+    match nothing, so no phrasing has to be known in advance."""
+    return [w.lower() for w in re.findall(r"[A-Za-z0-9._%+@*?\[\]-]+|[^\sA-Za-z0-9._%+@*?\[\],，;；。、:：!！?？()（）\"'“”‘’-]+", text or "")]
 
 
 def _names_of(name, rec):
@@ -67,6 +60,9 @@ def _names_of(name, rec):
 
 
 def word_matches(word, name, rec):
+    """Whether one word names this account: exactly, by glob, as part of a name or email (2+
+    characters: start, middle or end alike), a name written inside a longer non-Latin word, or
+    close to one (3+ characters, a typo or two)."""
     if name == MAIN and word in DEFAULT_WORDS:          # the default folder: by these words exactly
         return True
     names = _names_of(name, rec)
@@ -74,7 +70,12 @@ def word_matches(word, name, rec):
         return any(fnmatch.fnmatch(n, word) for n in names)
     if word in names:
         return True
-    return len(word) >= 3 and any(word in n for n in names)          # part of a name or email
+    if len(word) >= 2 and any(word in n for n in names):
+        return True
+    if not word.isascii() and any(len(n) >= 2 and n in word for n in names):
+        return True
+    return len(word) >= 3 and any(difflib.SequenceMatcher(None, word, n).ratio() >= 0.8
+                                  for n in names if abs(len(n) - len(word)) <= 2)
 
 
 def match(config, provider, words):

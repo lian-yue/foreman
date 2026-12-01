@@ -131,7 +131,7 @@ class Requests(unittest.TestCase):
         sel = lambda t: request.select(t, self.config, self.providers)
         self.assertIn(("agy", "c"), sel("agy c"))                      # platform + folder name
         self.assertEqual(sel("gglianyue"), [("agy", "c")])             # account email only
-        self.assertEqual(sel("agy gg 开头"), [("agy", "c")])             # phrase -> glob
+        self.assertEqual(sel("agy gg 开头"), [("agy", "c")])             # any phrasing: the word gg
         self.assertEqual(sel("*other*"), [("agy", "d")])               # glob, any platform
         self.assertIn(("agy", "main"), sel("agy 默认"))                   # the default folder
         self.assertNotIn(("agy", "main"), sel("agy de 开头"))             # default words match only exactly
@@ -139,7 +139,13 @@ class Requests(unittest.TestCase):
 
     def test_patterns(self):
         from fm import accounts
-        self.assertEqual(accounts.patterns("hi 开头 包含 abcd dfg 结尾 plain"), ["hi*", "*dfg", "*abcd*", "plain"])
+        self.assertEqual(accounts.patterns("大概 hi 那个, abc的 *x*"), ["大概", "hi", "那个", "abc", "的", "*x*"])
+
+    def test_any_phrasing_finds_the_account(self):
+        sel = lambda t: request.select(t, self.config, self.providers)
+        self.assertEqual(sel("gemini c 那个账号"), [("agy", "c")])        # gemini = agy (its own platform)
+        for text in ("大概 ggl 那个", "agy something like gglian", "agy gglianyu", "ggl开头的", "账号 lianyue"):
+            self.assertIn(("agy", "c"), sel(text), text)
 
     def test_api(self):
         s = self.parse("anthropic api opus 高")
