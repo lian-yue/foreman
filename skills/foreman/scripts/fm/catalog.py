@@ -64,10 +64,10 @@ def _note_newer(provider, ids):
     store.update_state(change)
 
 
-def agy_on_key(config, api, env, model, effort):
+def agy_on_key(config, api, env, model, effort, account="main"):
     """A Gemini API model as agy names it when agy runs on the key (effort in the id, stepping down
     where the model has no such effort): the API's gemini-4-neon at high -> gemini-4-neon-high."""
-    key = f"catalog|{api.name}:agy"
+    key = f"catalog|{api.name}/{account}:agy"
     ids = status.get(key)
     if ids is None:
         code, out, err = providers.run_quiet(["agy", "models"], env=env, timeout=90)

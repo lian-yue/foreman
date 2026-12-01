@@ -53,7 +53,8 @@ def tier_candidates(config, providers, tier):
             if only and name not in only:
                 continue
             out.append(Candidate(p, name, entry["model"], entry.get("effort", "high"),
-                                 (prio, accounts.priority(config, p, name)), exact=bool(entry.get("exact"))))
+                                 (prio, accounts.priority(config, p, name)), exact=bool(entry.get("exact")),
+                                 version=entry.get("version")))
     return out
 
 

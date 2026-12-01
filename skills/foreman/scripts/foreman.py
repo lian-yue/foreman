@@ -122,6 +122,8 @@ def cmd_run(args):
         die("no candidate for this task (check `foreman tiers`, accounts and --exclude)", runner.EXIT_NONE)
 
     name = args.name or runner.unique_name(tier or spec["provider"].removesuffix("-api"))
+    if args.name and runner.is_running(runner.load_sessions().get(args.name) or {}):
+        die(f"'{args.name}' is still running; pick another name or wait for it (foreman watch {args.name} -f)")
     job = argparse.Namespace(mode=args.mode, cd=str(Path(args.cd).expanduser().resolve()), add_dir=args.add_dir,
                              image=args.image, schema=args.schema, resume=None, quiet=args.quiet,
                              oneshot=args.oneshot, files=args.file, approve=args.approve, writes=args.writes,
@@ -142,7 +144,8 @@ def cmd_run(args):
                                   lambda m: print(m, file=sys.stderr, flush=True))
     if err:
         die(err, workspace.EXIT_CONFLICT)
-    runner.note_session(name, approve=args.approve, writes=args.writes, cd=job.cd,
+    runner.note_session(name, approve=args.approve, writes=args.writes, cd=job.cd, add_dir=args.add_dir,
+                        read_only=getattr(job, "read_only", False), home_folder=str(store.START[0].resolve()),
                         isolation=getattr(job, "isolation", None))
     try:
         out, tried = runner.run_task(config, job, cands, prompt, name, quiet=args.quiet)
@@ -151,7 +154,7 @@ def cmd_run(args):
     _notes(out, job, note)
     runner.report(out, tried, name, job, store.load_state())
     if args.out and out and out.res.final:
-        Path(args.out).expanduser().write_text(out.res.final)
+        Path(args.out).expanduser().write_text(out.res.final, encoding="utf-8")
     sys.exit(runner.exit_code(out))
 
 
@@ -177,7 +180,9 @@ def cmd_send(args):
     job = argparse.Namespace(mode=args.mode or rec.get("mode", "write"), cd=rec["cd"], add_dir=None, image=None,
                              schema=None, resume="history" if oneshot else rec["session"], quiet=args.quiet,
                              oneshot=oneshot, files=args.file, timeout=args.timeout,
-                             approve=args.approve or rec.get("approve"), writes=rec.get("writes"), allow_rules=[])
+                             approve=args.approve or rec.get("approve"), writes=rec.get("writes"), allow_rules=[],
+                             read_only=bool(rec.get("read_only")) and not args.mode)
+    job.add_dir = rec.get("add_dir")
     if p.name == "grok" and job.mode != rec.get("mode", "write"):
         die(f"grok keeps a conversation's sandbox ({rec.get('mode')}); start a new run for --mode {job.mode}")
     note, err = workspace.acquire(config, job, args.name, args.on_conflict, None, job.timeout,
@@ -203,8 +208,11 @@ def _notes(out, job, note):
         out.changed = [c for c in out.changed if not approval_writable(c, job)]
         if out.changed:
             out.cand.notes.append("READ-ONLY RUN CHANGED FILES (check them): " + ", ".join(out.changed[:20]))
+        elif getattr(out, "tracked", False):
+            out.cand.notes.append("read-only: git sees no change outside its writable places "
+                                  "(ignored files and places outside the repository aren't seen)")
         else:
-            out.cand.notes.append("read-only: no files changed outside its writable places")
+            out.cand.notes.append("read-only: changes can't be checked here (not a git repository)")
         return
     stray = workspace.outside_scope(job, out.changed) if out.changed else []
     if stray:
@@ -236,13 +244,13 @@ def cmd_show(args):
         print(f"<!-- {args.name}: {rec.get('provider')}/{rec.get('account')} · {rec.get('model')} · "
               f"{rec.get('effort')} · {rec.get('turns', 0)} turns · {state} · {rec.get('cd')} -->")
     if path.exists():
-        print(path.read_text(errors="replace"))
+        print(path.read_text(encoding="utf-8", errors="replace"))
     if rec and runner.is_running(rec) and rec.get("run_dir"):
         live = Path(rec["run_dir"]) / "progress.log"
         print("\n## Turn in progress\n")
-        print((Path(rec["run_dir"]) / "prompt.md").read_text(errors="replace").strip() if (Path(rec["run_dir"]) / "prompt.md").exists() else "")
+        print((Path(rec["run_dir"]) / "prompt.md").read_text(encoding="utf-8", errors="replace").strip() if (Path(rec["run_dir"]) / "prompt.md").exists() else "")
         if live.exists():
-            print("\n```\n" + live.read_text(errors="replace").strip() + "\n```")
+            print("\n```\n" + live.read_text(encoding="utf-8", errors="replace").strip() + "\n```")
 
 
 def cmd_watch(args):
@@ -256,7 +264,7 @@ def cmd_watch(args):
     run_dir, offset = rec["run_dir"], 0
     log = Path(run_dir) / "progress.log"
     if log.exists():
-        sys.stdout.write("".join(log.read_text(errors="replace").splitlines(True)[-args.lines:]))
+        sys.stdout.write("".join(log.read_text(encoding="utf-8", errors="replace").splitlines(True)[-args.lines:]))
         offset = log.stat().st_size
     try:
         while args.follow and running:
@@ -453,12 +461,13 @@ def cmd_refresh(args):
     config, providers = setup()
     hits = req_mod.select(" ".join(args.who), config, providers)
     for p, a in hits:
-        for prefix in (f"catalog|{p}/{a}", f"quota|{p}/{a}", f"login|{p}/{a}"):
-            status.drop(prefix)
+        for key in (f"catalog|{p}/{a}", f"catalog|{p}/{a}:agy", f"quota|{p}/{a}", f"login|{p}/{a}"):
+            status.remove(key)
     print("refreshed: " + (", ".join(f"{p}/{accounts.shown(a)}" for p, a in hits) or "nothing matched"))
 
 
-ORDER_SPLIT = r"\s*(?:>|,|，|;|；|然后|再用|再|接着|其次|之后|(?<![a-z])then(?![a-z]))\s*"
+ORDER_SPLIT = r"\s*(?:>|,|，|;|；|然后|再用|再|接着|其次|之后|^先|(?<![a-z])then(?![a-z]))\s*"
+CHAIN_SPLIT = r"\s*(?:>|,|，|;|；|然后|再用|再|接着|其次|之后|^先|(?<![a-z])(?:then|and)(?![a-z]))\s*"
 SAME_SPLIT = r"\s*(?:=|\||或者|或|和|与|(?<![a-z])(?:and|or)(?![a-z]))\s*"
 
 
@@ -476,6 +485,8 @@ def tier_entries(text, tier, config, providers):
             entry = {"use": p.name, "model": spec.get("family") or p.settings.get("default_model"),
                      "effort": spec.get("effort") or (config.get("tier_default_effort") or {}).get(tier, "high"),
                      "priority": prio}
+            if spec.get("version"):
+                entry["version"] = spec["version"]
             if spec.get("accounts"):
                 entry["accounts"] = spec["accounts"]
             if spec.get("self"):
@@ -507,24 +518,42 @@ def cmd_tier(args):
     if not entries:
         die("give what to use, e.g. `foreman tier set ultra \"astra 超高, agy neon 超高\"`")
     if args.action == "add":
-        start = max([e.get("priority", 1) for e in config["tiers"].get(tier, [])] or [0])
-        entries = config["tiers"].get(tier, []) + [dict(e, priority=e["priority"] + start) for e in entries]
+        # Add to what this layer sees (its own value, else the layers below it), not to a project's
+        # value when writing the global layer.
+        below = {}
+        for name, _, data in store.layers():
+            below = store._merge(below, data)
+            if name == _scope(args):
+                break
+        current = (below.get("tiers") or {}).get(tier, [])
+        start = max([e.get("priority", 1) for e in current] or [0])
+        entries = current + [dict(e, priority=e["priority"] + start) for e in entries]
     store.update_config(lambda c: c.setdefault("tiers", {}).__setitem__(tier, entries), _scope(args))
     cmd_tiers(args)
 
 
 APPROVER_WORDS = ((r"^(auto|自动|自动审批)$", "auto"), (r"^(rules?|规则)$", "rules"),
-                  (r"^(host|me|you|我|你|我审|你审|人工|手动|人审)$", "host"),
+                  (r"^(host|me|you|我|你|我来|你来|人工|手动|人)$", "host"),
                   (r"^(allow|允许|批准|放行|全部允许)$", "allow"), (r"^(deny|拒绝|禁止|全部拒绝)$", "deny"))
 SELF_RE = re.compile(r"^(?:自己的?|你自己的?|own|self|my own|your own)\s*(?:subagent|子代理)?\s*(.*)$", re.I)
 
 
-def approval_chain(text):
-    """Plain words -> an approval chain: "auto, 然后自己的 opus" -> ["auto", "self:opus"]."""
+def approval_chain(text, config, providers):
+    """Plain words -> an approval chain: "auto, 然后自己的 opus" -> ["auto", "self:opus"]. The literal
+    forms (model:sol, self:opus, host...) pass as they are; a model that names nothing is refused."""
     chain = []
-    for part in [p.strip() for p in re.split(ORDER_SPLIT, text) if p.strip()]:
-        part = re.sub(r"^(用|让|交给|给|by|with)\s*", "", part).strip()
-        part = re.sub(r"\s*(审|审批|来审|审核|review)$", "", part).strip()
+    for part in [p.strip() for p in re.split(CHAIN_SPLIT, text) if p.strip()]:
+        part = re.sub(r"^(用|让|交给|给|由|by|with)\s*", "", part).strip()
+        part = re.sub(r"\s*(来审批|来审核|来审|审批|审核|审|review)$", "", part).strip()
+        if not part:
+            continue
+        literal = re.match(r"^(model|self):\s*(.*)$", part, re.I)
+        if literal:
+            kind, rest = literal.group(1).lower(), literal.group(2).strip()
+            part = rest if kind == "model" else part
+            if kind == "self":
+                chain.append(f"self:{rest}" if rest else "self")
+                continue
         hit = next((name for rx, name in APPROVER_WORDS if re.match(rx, part, re.I)), None)
         if hit:
             chain.append(hit)
@@ -533,6 +562,10 @@ def approval_chain(text):
         if m:
             chain.append(f"self:{m.group(1).strip()}" if m.group(1).strip() else "self")
             continue
+        spec = req_mod.parse(part, config, providers)
+        if not spec.get("provider"):
+            die(f"'{part}' is no approver and names no model foreman knows (approvers: auto rules host allow deny "
+                f"self[:model] model:<request>)")
         chain.append(f"model:{part}")
     return chain
 
@@ -544,7 +577,8 @@ def cmd_approval(args):
         print(f"approval: your {_scope(args)} settings removed; now " + " > ".join(store.load_config()["approval"]["chain"]))
         return
     if args.action == "set":
-        chain = approval_chain(" ".join(args.rest))
+        config, providers = setup()
+        chain = approval_chain(" ".join(args.rest), config, providers)
         if not chain:
             die("give the approvers in order, e.g. `foreman approval set \"auto, 自己的 opus\"`")
         store.update_config(lambda c: c.setdefault("approval", {}).__setitem__("chain", chain), _scope(args))
@@ -580,7 +614,7 @@ def cmd_usage(args):
     picked = set(req_mod.select(" ".join(args.who), config, providers)) if args.who else None
     rows = {}
     try:
-        lines = runner.USAGE_FILE.read_text().splitlines()
+        lines = runner.USAGE_FILE.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         lines = []
     for line in lines:
@@ -903,7 +937,7 @@ def cmd_migrate(args):
     done = []
     acc_file = old / "agy-accounts.json"
     if acc_file.exists():
-        names = json.loads(acc_file.read_text()).get("accounts", [])
+        names = json.loads(acc_file.read_text(encoding="utf-8")).get("accounts", [])
         def change(c):
             recs = c.setdefault("accounts", {}).setdefault("agy", {})
             for i, n in enumerate(names, 1):
@@ -916,7 +950,7 @@ def cmd_migrate(args):
     env_file = old / "api.env"
     names = {"OPENAI_API_KEY": "openai-api", "ANTHROPIC_API_KEY": "anthropic-api", "GEMINI_API_KEY": "gemini-api"}
     if env_file.exists():
-        for line in env_file.read_text().splitlines():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
             k, _, v = line.partition("=")
             if k.strip() in names and v.strip():
                 apis.set_key(names[k.strip()], MAIN, v.strip().strip("'\""))
@@ -1100,8 +1134,10 @@ def main():
         store.START[0] = Path(args.cd).expanduser()
     elif args.cmd == "send":
         rec = runner.load_sessions().get(args.name) or {}
-        if rec.get("cd"):
-            store.START[0] = Path(rec["cd"])
+        # The project settings of the folder the conversation started from (an isolated run works
+        # in a worktree or copy elsewhere).
+        if rec.get("home_folder") or rec.get("cd"):
+            store.START[0] = Path(rec.get("home_folder") or rec["cd"])
     args.fn(args)
 
 

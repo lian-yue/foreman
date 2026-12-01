@@ -36,7 +36,7 @@ foreman watch <name> -f                                      # live progress
 foreman sessions
 ```
 
-Run long tasks in the background and read `foreman show` / `watch` instead of waiting blind. Exit codes: 0 ok · 1 failed / timed out · 3 nothing available (the report says why each candidate was skipped: use your own subagent) · 4 quota hit · 5 not signed in · 6 API not asked for · 7 names your own platform · 8 write scope overlaps a running task (only with --on-conflict refuse).
+Run long tasks in the background and read `foreman show` / `watch` instead of waiting blind. Exit codes: 0 ok · 1 failed / timed out · 3 nothing available (the report says why each candidate was skipped: use your own subagent) · 4 quota hit · 5 not signed in · 6 API not asked for · 7 names your own platform · 8 write scope overlaps a running task (with --on-conflict refuse, or wait that ran out of time).
 
 ## Quota, accounts, availability
 
@@ -52,7 +52,7 @@ Run long tasks in the background and read `foreman show` / `watch` instead of wa
 
 ## Read-only work
 
-`--mode read` for anything that must change nothing: audits, reviews, research, answering questions, analysis, planning. Every platform runs it read-only (agy over ACP so each edit request is refused), many can run in parallel with anything, and the report confirms no files changed. Read-only except some places: add `--writes` with folders or globs, e.g. `--mode read --writes '**/.cache/**'` (every `.cache` folder at any depth; `**` = any number of folders, `*` = within one name); temp folders are always writable. Edits anywhere else are refused outright. Grok can't allow only some places, so there it stays fully read-only.
+`--mode read` for anything that must change nothing: audits, reviews, research, answering questions, analysis, planning. Every platform runs it read-only (agy over ACP so each edit request is refused); commands pass only when on the read-only command list (`approval.read_only_commands`, none of `approval.write_markers`) or an approver in the chain allows them. Read-only runs take no write lock, so they run alongside anything, and the report says whether git saw any change. Read-only except some places: add `--writes` with folders or globs, e.g. `--mode read --writes '**/.cache/**'` (every `.cache` folder at any depth; `**` = any number of folders, `*` = within one name); temp folders are always writable. Edits anywhere else are refused outright. Grok can't allow only some places, so there it stays fully read-only.
 
 ## Planning parallel work: no conflicts
 
@@ -67,8 +67,8 @@ The report flags any file written outside the run's writable folders.
 ## Permissions and approvals
 
 What an agent may do is decided by one approval chain for every platform (config `approval.chain`, or `--approve` per run): approvers in order, each allows, denies or passes on.
-- `rules`: config `approval.allow` / `approval.deny` (`cmd:<glob>`, `edit:<glob>`, `fetch:<glob>`; risky commands like `git push`, `sudo`, `rm -rf /` are always denied), reads pass, edits inside the writable folders pass; anything else is passed on.
-- `auto`: allow, trusting the platform's sandbox for the mode. `allow` / `deny`: always.
+- `rules`: config `approval.allow` / `approval.deny` (`cmd:<glob>`, `edit:<glob>`, `fetch:<glob>`; the default deny list catches `git push`, `sudo`, `rm -rf /` and the like — glob patterns, not a sandbox), reads pass, edits inside the writable folders pass; anything else is passed on.
+- `auto`: the clear cases like `rules`; in the middle of a chain it passes the rest on, last in the chain it allows the rest within the platform's sandbox (never a command in a read-only run, unless the platform's sandbox is truly read-only). `allow` / `deny`: always.
 - `model:<request>`: a model judges it — any platform, account or model you can name (`model:sol`, `model:grok`, `model:anthropic api opus 中`).
 - `host`: you decide. The request shows in the run's live output and in `foreman approvals`; review it yourself or with your own subagent, then `foreman approve <name> <id|all> [--always]` or `foreman deny <name> <id|all> [reason]`. The user can answer the same way. Unanswered after `approval.timeout_seconds` → `on_timeout` (deny).
 Example: `--approve rules,model:sol,host`. The default chain `auto` intercepts nothing (each platform's own sandbox, as before). agy and Cursor are asked over ACP, Claude Code over its host permission prompts, Codex over its app-server; Grok has no interface foreman can answer, so it runs under its own sandbox and the report says so. When an agent says it needs something outside its permissions, it asks through this chain; decide it there rather than widening the run.

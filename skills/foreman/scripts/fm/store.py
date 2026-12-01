@@ -75,7 +75,7 @@ def write_atomic(path, text, mode=None):
         private_dir(path.parent)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text)
+    tmp.write_text(text, encoding="utf-8")
     if mode is not None:
         os.chmod(tmp, mode)
     os.replace(tmp, path)
@@ -83,11 +83,32 @@ def write_atomic(path, text, mode=None):
 
 def read_json(path, default):
     try:
-        return json.loads(path.read_text())
+        return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return default
     except json.JSONDecodeError as e:
         raise SystemExit(f"foreman: {path} is not valid JSON ({e}); fix or remove it")
+
+
+def pid_alive(pid):
+    """Whether a process exists (os.kill(pid, 0) on POSIX; on Windows signal 0 is CTRL_C_EVENT, so
+    ask the OS for a handle instead)."""
+    if not pid:
+        return False
+    if os.name == "nt":
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))   # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return code.value == 259                                               # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
 
 
 def lock_file(f, blocking=True):
@@ -186,8 +207,17 @@ def load_config(start=None):
 
 def update_config(change, scope="global"):
     """Change the user's global config.json, or (scope "project") the project's .foreman/config.json.
-    Only what the user set is written; defaults stay in defaults.json."""
-    return update_json(CONFIG_FILE if scope == "global" else project_target(), change)
+    Only what the user set is written; defaults stay in defaults.json. A project file left empty is
+    removed (with its folder when that is empty too)."""
+    path = CONFIG_FILE if scope == "global" else project_target()
+    obj = update_json(path, change)
+    if scope == "project" and not obj:
+        path.unlink(missing_ok=True)
+        try:
+            path.parent.rmdir()
+        except OSError:
+            pass
+    return obj
 
 
 def load_state():

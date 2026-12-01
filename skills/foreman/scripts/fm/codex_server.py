@@ -8,7 +8,10 @@ item/permissions/requestApproval (and their v1 forms) through approval.decide; f
 turn notifications until turn/completed.
 """
 import json
+import shutil
 import threading
+import time
+from pathlib import Path
 
 from . import approval
 from .acp import Client
@@ -31,7 +34,7 @@ def server_command(job):
 def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
     """One turn. Returns (Result, timed_out, returncode)."""
     res = Result()
-    progress = open(run_dir / "progress.log", "a")
+    progress = open(run_dir / "progress.log", "a", encoding="utf-8")
     done = threading.Event()
     files = {}                                    # itemId -> paths of a pending file change
     state = {"answer": "", "status": None, "error": None}
@@ -108,12 +111,22 @@ def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
             return {"answers": {}}
         return None
 
-    client = Client(server_command(job), job.cd, env, run_dir, on_message)
+    cmd = server_command(job)
+    cmd[0] = shutil.which(cmd[0]) or cmd[0]
+    client = Client(cmd, job.cd, env, run_dir, on_message)
     timed_out = False
     try:
         client.call("initialize", {"clientInfo": {"name": "foreman", "version": "1"}}, timeout=120)
         client.notify("initialized", {})
-        settings = {"cwd": job.cd, "model": model, "approvalPolicy": "untrusted", "sandbox": SANDBOX[job.mode]}
+        # Read-only (also read-only with a few writable places): Codex's real read-only sandbox; its
+        # requests to write those places come to the chain as escalations.
+        sandbox = "read-only" if approval.read_only(job) else SANDBOX[job.mode]
+        job.readonly_sandbox = sandbox == "read-only"
+        settings = {"cwd": job.cd, "model": model, "approvalPolicy": "untrusted", "sandbox": sandbox}
+        if sandbox == "workspace-write":
+            settings["config"] = {"sandbox_workspace_write": {
+                "network_access": True,
+                "writable_roots": [str(Path(job.cd, d).resolve()) for d in job.add_dir or []]}}
         if job.resume and job.resume != "last":
             started = client.call("thread/resume", dict(settings, threadId=job.resume), timeout=120)
         else:
@@ -126,13 +139,20 @@ def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
         turn = {"threadId": tid, "input": [{"type": "text", "text": prompt}], "effort": job.effort, "model": model}
         if job.schema:
             turn["outputSchema"] = json.loads(open(job.schema).read())
-        client.call("turn/start", turn, timeout=120)
-        if not done.wait(job.timeout or None):
-            timed_out = True
-            try:
-                client.call("turn/interrupt", {"threadId": tid}, timeout=20)
-            except (RuntimeError, TimeoutError):
-                pass
+        started_turn = client.call("turn/start", turn, timeout=120)
+        turn_id = (started_turn.get("turn") or {}).get("id") or started_turn.get("turnId")
+        deadline = time.time() + job.timeout if job.timeout else None
+        while not done.wait(1):
+            if client.eof.is_set():
+                res.errors.append("codex app-server exited before the turn completed")
+                break
+            if deadline and time.time() > deadline:
+                timed_out = True
+                try:
+                    client.call("turn/interrupt", {"threadId": tid, "turnId": turn_id}, timeout=20)
+                except (RuntimeError, TimeoutError, OSError):
+                    pass
+                break
         res.final = state["answer"].strip()
         if state["status"] not in (None, "completed"):
             err = state["error"] or {}
@@ -140,7 +160,7 @@ def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
         say(f"done ({state['status']})")
     except TimeoutError:
         timed_out = True
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
         res.errors.append(one_line(e, 500))
     finally:
         try:

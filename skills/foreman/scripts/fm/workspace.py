@@ -28,11 +28,7 @@ EXIT_CONFLICT = 8
 
 
 def _alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except (ProcessLookupError, PermissionError, OSError):
-        return False
+    return store.pid_alive(pid)
 
 
 def _git(cwd, *args):
@@ -44,14 +40,18 @@ def _git(cwd, *args):
 
 
 def scope_of(job):
-    """Absolute roots of what the run may write (globs cut at their first wildcard)."""
+    """Absolute folders the run may write: each --writes path, a glob cut back to the folder before
+    its first wildcard ("src/a*" -> src, "**/.cache/**" -> the run's folder); no --writes: the
+    run's folder, or nothing for a read-only run."""
     base = Path(job.cd)
+    given = getattr(job, "writes", None) or ([] if getattr(job, "read_only", False) else ["."])
     roots = []
-    for w in getattr(job, "writes", None) or ["."]:
-        p = Path(w) if os.path.isabs(w) else base / w
-        text = str(p)
-        cut = min([text.index(c) for c in "*?[" if c in text] or [len(text)])
-        roots.append(str(Path(text[:cut]).resolve()) if cut else text)
+    for w in given:
+        text = str(Path(w) if os.path.isabs(w) else base / w)
+        first = min([text.index(c) for c in "*?[" if c in text] or [len(text)])
+        if first < len(text):
+            text = text[:text.rfind(os.sep, 0, first) + 1] or os.sep
+        roots.append(str(Path(text).resolve()))
     return roots
 
 
@@ -95,50 +95,59 @@ def isolate(job, name, how):
         rel = src.resolve().relative_to(top.resolve())
         dest = store.DATA_DIR / "worktrees" / top.name / name
         branch = f"foreman/{name}"
+        base = _git(top, "rev-parse", "HEAD")[1]
         if not dest.exists():
             code, _, err = _git(top, "worktree", "add", "-b", branch, str(dest), "HEAD")
             if code:
                 raise RuntimeError(f"git worktree add failed: {err[-300:]}")
         job.cd = str(dest / rel)
-        job.isolation = {"how": "worktree", "path": str(dest), "branch": branch, "repo": str(top)}
+        job.isolation = {"how": "worktree", "path": str(dest), "branch": branch, "repo": str(top), "base": base}
         return (f"worked in its own worktree {dest} on branch {branch} (from the current commit; uncommitted "
                 f"changes of the original checkout are not in it). Its changes are left uncommitted there: "
                 f"`foreman patch {name} | git -C {top} apply`, or commit them in the worktree and merge {branch}; "
                 f"clean up with `git -C {top} worktree remove {dest}` and `git -C {top} branch -D {branch}`")
     dest = store.DATA_DIR / "copies" / name
+    baseline = store.DATA_DIR / "copies" / f"{name}.baseline.git"
     if not dest.exists():
-        shutil.copytree(src, dest, symlinks=True, ignore=shutil.ignore_patterns(
-            *(job.copy_ignore or [])))
+        shutil.copytree(src, dest, symlinks=True, ignore=shutil.ignore_patterns(*(job.copy_ignore or [])))
+        # A snapshot of the copy as made, in a git dir of its own: the patch is the run's changes only.
+        git = ["git", f"--git-dir={baseline}", f"--work-tree={dest}"]
+        for args in (["init", "-q"], ["add", "-A", "-f"],
+                     ["-c", "user.name=foreman", "-c", "user.email=foreman@localhost", "commit", "-q",
+                      "--allow-empty", "-m", "baseline"]):
+            subprocess.run(git + args, capture_output=True, text=True, timeout=600)
     job.cd = str(dest)
-    job.isolation = {"how": "copy", "path": str(dest), "from": str(src)}
+    job.isolation = {"how": "copy", "path": str(dest), "from": str(src), "baseline": str(baseline)}
     return f"worked in a copy {dest} of {src}; its changes: foreman patch {name}"
 
 
 def patch(rec):
-    """The changes an isolated run made, as a unified diff against where it came from."""
+    """The changes an isolated run made, as a unified diff with paths relative to the folder it was
+    isolated from (`git apply` there): a worktree against the commit it started from (its commits
+    included), a copy against the snapshot taken when it was made."""
     iso = rec.get("isolation") or {}
     if iso.get("how") == "worktree":
         _git(iso["path"], "add", "-A", "--intent-to-add")
-        return _git(iso["path"], "diff", "HEAD")[1]
+        return _git(iso["path"], "diff", iso.get("base") or "HEAD")[1] + "\n"
     if iso.get("how") == "copy":
-        try:
-            r = subprocess.run(["diff", "-ruN", "-x", ".git", "-x", "node_modules", "-x", ".cache", iso["from"], iso["path"]],
-                               capture_output=True, text=True, timeout=300)
-            return r.stdout
-        except (OSError, subprocess.TimeoutExpired) as e:
-            return f"(diff failed: {e})"
+        git = ["git", f"--git-dir={iso['baseline']}", f"--work-tree={iso['path']}"]
+        subprocess.run(git + ["add", "-A", "-f"], capture_output=True, text=True, timeout=600)
+        r = subprocess.run(git + ["diff", "--cached", "HEAD"], capture_output=True, text=True, timeout=600)
+        return r.stdout
     return ""
 
 
 def acquire(config, job, name, on_conflict, isolate_how, timeout, echo):
     """Decide where the run works and lock its scope. Returns (note or None, error or None)."""
-    if job.mode == "read":
-        return None, None
+    if job.mode == "read" and not getattr(job, "writes", None):
+        return None, None                         # reads only: nothing to keep apart
     note = None
     if isolate_how:
         note = isolate(job, name, isolate_how)
         return note, None                         # a folder of its own: nothing to lock against
     scope = scope_of(job)
+    if not scope:
+        return None, None
     policy = on_conflict or (config.get("conflict") or {}).get("on_conflict", "allow")
     deadline = time.time() + (timeout or 3600)
     while True:

@@ -8,6 +8,7 @@ readable steps go to progress.log like any other run.
 """
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -22,15 +23,29 @@ KINDS = {"execute": "execute", "edit": "edit", "delete": "edit", "move": "edit",
          "fetch": "fetch", "think": "read"}
 
 
+# The safe answer to each approval request when deciding it failed: refuse.
+REFUSALS = {"session/request_permission": {"outcome": {"outcome": "cancelled"}},
+            "item/commandExecution/requestApproval": {"decision": "decline"},
+            "item/fileChange/requestApproval": {"decision": "decline"},
+            "execCommandApproval": {"decision": "denied"}, "applyPatchApproval": {"decision": "denied"},
+            "item/permissions/requestApproval": {"permissions": {}, "scope": "turn"}}
+
+
+RUNNING = []                                       # agent processes of this foreman process
+
+
 class Client:
     def __init__(self, cmd, cwd, env, run_dir, on_request):
-        self.log = open(run_dir / "stdout.log", "w")
+        self.log = open(run_dir / "stdout.log", "w", encoding="utf-8")
+        self.eof = threading.Event()
         self.proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=open(run_dir / "stderr.log", "w"), text=True, bufsize=1,
+                                     stderr=open(run_dir / "stderr.log", "w", encoding="utf-8"), text=True,
+                                     encoding="utf-8", errors="replace", bufsize=1,
                                      **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
                                         else {"start_new_session": True}))
         self.on_request, self.next_id, self.replies = on_request, 0, {}
         self.cond, self.lock = threading.Condition(), threading.Lock()
+        RUNNING.append(self.proc)                  # stopped with foreman (see run.stop_on_signal)
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
 
@@ -58,12 +73,30 @@ class Client:
         with self.cond:
             self.replies["eof"] = True
             self.cond.notify_all()
+        self.eof.set()
 
     def _handle(self, msg):
+        """Answer one request from the agent. Whatever goes wrong here, the agent gets an answer (a
+        refusal for permission requests) instead of waiting forever."""
+        method = msg["method"]
         try:
-            result = self.on_request(msg["method"], msg.get("params") or {})
-            self._send({"jsonrpc": "2.0", "id": msg["id"], "result": result} if result is not None else
-                       {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "not supported"}})
+            result = self.on_request(method, msg.get("params") or {})
+        except Exception as e:                     # noqa: BLE001 - must always answer
+            result = REFUSALS.get(method)
+            if result is None:
+                self._reply_error(msg, f"foreman failed to answer: {e}")
+                return
+        if result is None:
+            self._reply_error(msg, "not supported")
+            return
+        try:
+            self._send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+        except (OSError, ValueError):
+            pass
+
+    def _reply_error(self, msg, text):
+        try:
+            self._send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": text}})
         except (OSError, ValueError):
             pass
 
@@ -92,7 +125,7 @@ class Client:
 def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kill_tree):
     """One turn over ACP. Returns (Result, timed_out, returncode)."""
     res = Result()
-    progress = open(run_dir / "progress.log", "a")
+    progress = open(run_dir / "progress.log", "a", encoding="utf-8")
     words = []                                    # the answer: text since the last tool call
     denied = []
 
@@ -104,8 +137,12 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
         if "".join(words).strip():
             say("say: " + one_line("".join(words), 400))
 
+    prompting = threading.Event()               # updates before the prompt are a replay (session/load)
+
     def on_request(method, params):
         if method == "session/update":
+            if not prompting.is_set():
+                return None
             u = params.get("update") or {}
             kind = u.get("sessionUpdate")
             if kind == "agent_message_chunk":
@@ -122,6 +159,7 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
         if method == "session/request_permission":
             tc = params.get("toolCall") or {}
             raw = tc.get("rawInput") or tc.get("args") or {}
+            raw = raw if isinstance(raw, dict) else {"command": str(raw)}
             req = approval.Request(
                 kind=KINDS.get(tc.get("kind"), "other"), title=tc.get("title") or tc.get("name") or "",
                 command=raw.get("CommandLine") or raw.get("command") or (tc.get("title") if tc.get("kind") == "execute" else ""),
@@ -139,7 +177,11 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
             return {"outcome": {"outcome": "selected", "optionId": pick["optionId"]}}
         return None                               # fs/terminal requests: we offer neither
 
-    client = Client(ACP_COMMAND[provider_name], job.cd, env, run_dir, on_request)
+    cmd = list(ACP_COMMAND[provider_name])
+    if provider_name == "agy" and job.mode != "full":
+        cmd.append("--sandbox")                    # commands restricted to the folder, as without approvals
+    cmd[0] = shutil.which(cmd[0]) or cmd[0]
+    client = Client(cmd, job.cd, env, run_dir, on_request)
     timed_out = False
     try:
         client.call("initialize", {"protocolVersion": 1, "clientCapabilities": {
@@ -164,6 +206,7 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
                 pass
         text = ("READ-ONLY TASK: do not create, edit or delete any file.\n\n" if job.mode == "read" else "") + prompt
         say(f"started over ACP: {provider_name} / {model} / approvals: {' > '.join(approval.chain_of(config, job))}")
+        prompting.set()
         result = client.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]},
                              timeout=job.timeout or None)
         flush()
@@ -188,7 +231,7 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
             pass
         flush()
         res.final = "".join(words).strip()
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
         res.errors.append(one_line(e, 500))
     finally:
         try:

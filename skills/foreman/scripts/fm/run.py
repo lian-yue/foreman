@@ -8,6 +8,7 @@ asked, what the agent said and did, its answer), so a conversation can be read l
 """
 import json
 import os
+from contextlib import contextmanager
 import shutil
 import signal
 import subprocess
@@ -33,6 +34,7 @@ class Outcome:
         self.cand, self.model, self.effort, self.res = cand, model, effort, res or Result()
         self.run_dir, self.elapsed, self.detail, self.cost = run_dir, elapsed, detail, cost
         self.changed, self.stderr = list(changed), stderr
+        self.tracked = False         # whether file changes could be seen (a git repository)
 
 
 # ---------------------------------------------------------------- sessions and transcripts
@@ -83,7 +85,7 @@ def append_transcript(name, out, prompt, mode):
     steps = ""
     progress = out.run_dir / "progress.log" if out.run_dir else None
     if progress and progress.exists():
-        steps = progress.read_text(errors="replace").strip()
+        steps = progress.read_text(encoding="utf-8", errors="replace").strip()
     turn = load_sessions().get(name, {}).get("turns", 0)
     lines = [f"\n## Turn {turn} · {store.now():%Y-%m-%d %H:%M} · {c.provider.name}/{c.account} · "
              f"{out.model} · {out.effort} · {mode} · {out.kind} ({out.elapsed:.0f}s)\n",
@@ -95,7 +97,7 @@ def append_transcript(name, out, prompt, mode):
     lines += ["### Answer\n", (res.final or "(no answer)").strip(), ""]
     path = session_dir(name) / "transcript.md"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a") as f:
+    with open(path, "a", encoding="utf-8") as f:
         if f.tell() == 0:
             f.write(f"# {name}\n")
         f.write("\n".join(lines) + "\n")
@@ -151,6 +153,25 @@ def scrub_env(env):
     return {k: v for k, v in base.items() if not k.startswith(HOST_MARKERS)}
 
 
+@contextmanager
+def stop_on_signal():
+    """If foreman is stopped (host timeout, task stopped) while an interactive runner works, stop
+    the agents it started too, then exit."""
+    def stop(signum, frame):
+        for proc in list(acp.RUNNING):
+            kill_tree(proc)
+        raise SystemExit(128 + signum)
+    handlers = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            handlers[getattr(signal, name)] = signal.signal(getattr(signal, name), stop)
+    try:
+        yield
+    finally:
+        for sig, old in handlers.items():
+            signal.signal(sig, old)
+
+
 # ---------------------------------------------------------------- process control
 
 def _descendants(pid):
@@ -177,11 +198,7 @@ def _quiet(cmd):
 
 
 def _alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except (ProcessLookupError, PermissionError, OSError):
-        return False
+    return store.pid_alive(pid)
 
 
 def kill_tree(proc):
@@ -229,10 +246,10 @@ def run_cli(config, job, cand, model, effort, name, prompt):
         else:
             job.child_env = p.env(cand.account)
         if p.kind == "api" and p.backend == "agy":
-            model, effort = catalog.agy_on_key(config, p, job.child_env, model, effort)
+            model, effort = catalog.agy_on_key(config, p, job.child_env, model, effort, cand.account)
             job.effort = effort
         run_dir = new_turn_dir(name)
-        (run_dir / "prompt.md").write_text(prompt)
+        (run_dir / "prompt.md").write_text(prompt, encoding="utf-8")
         job.run_name, job.task_summary = name, prompt
         # Approvals: over ACP where the platform speaks it; elsewhere its own sandbox governs the run.
         # agy has no read-only sandbox: a read-only run goes over ACP so every edit request is refused.
@@ -260,19 +277,22 @@ def run_cli(config, job, cand, model, effort, name, prompt):
     except (RuntimeError, OSError) as e:
         return Outcome("setup", cand, model, effort, detail=str(e))
     (run_dir / "command.json").write_text(json.dumps({"cmd": [c if len(c) < 400 else c[:400] + "…" for c in cmd],
-                                                       "cwd": job.cd}, indent=2, ensure_ascii=False))
+                                                       "cwd": job.cd}, indent=2, ensure_ascii=False), encoding="utf-8")
     known = getattr(job, "preset_session", None) or (job.resume if job.resume not in (None, "last") else None)
     note_session(name, provider=p.name, account=cand.account, model=model, effort=effort, mode=job.mode, cd=job.cd,
                  run_dir=str(run_dir), pid=os.getpid(), running=True, session=known)
     if via_acp or via_codex:
         echo = LiveEcho(run_dir, not job.quiet).__enter__()
         before, start = git_snapshot(job.cd), time.time()
-        if via_acp:
-            res, timed_out, returncode = acp.run(config, job, p.backend, model, prompt, run_dir, scrub_env(job.child_env),
-                                                 lambda s: note_session(name, session=s), kill_tree)
-        else:
-            res, timed_out, returncode = codex_server.run(config, job, model, prompt, run_dir, scrub_env(job.child_env),
-                                                          lambda s: note_session(name, session=s), kill_tree)
+        with stop_on_signal():
+            if via_acp:
+                res, timed_out, returncode = acp.run(config, job, p.backend, model, prompt, run_dir,
+                                                     scrub_env(job.child_env), lambda s: note_session(name, session=s),
+                                                     kill_tree)
+            else:
+                res, timed_out, returncode = codex_server.run(config, job, model, prompt, run_dir,
+                                                              scrub_env(job.child_env),
+                                                              lambda s: note_session(name, session=s), kill_tree)
         echo.__exit__()
         return _outcome(config, cand, model, effort, name, run_dir, res, timed_out, returncode, before, start, known)
     progress = ProgressLog(run_dir, p.backend, lambda s: note_session(name, session=s),
@@ -281,14 +301,16 @@ def run_cli(config, job, cand, model, effort, name, prompt):
     echo = LiveEcho(run_dir, not job.quiet).__enter__()
     before, start, timed_out = git_snapshot(job.cd), time.time(), False
     if via_host:
-        returncode, timed_out = claude_host.run(config, job, cmd, prompt, run_dir, scrub_env(job.child_env), kill_tree)
+        with stop_on_signal():
+            returncode, timed_out = claude_host.run(config, job, cmd, prompt, run_dir, scrub_env(job.child_env),
+                                                    kill_tree)
         progress.stop()
         echo.__exit__()
         res = Result()
         parse(run_dir, res)
         return _outcome(config, cand, model, effort, name, run_dir, res, timed_out, returncode, before, start, known)
     popen_extra = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
-    with open(run_dir / "stdout.log", "w") as out, open(run_dir / "stderr.log", "w") as err:
+    with open(run_dir / "stdout.log", "w", encoding="utf-8") as out, open(run_dir / "stderr.log", "w", encoding="utf-8") as err:
         try:
             proc = subprocess.Popen(cmd, cwd=job.cd, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL,
                                     stdout=out, stderr=err, text=True, env=scrub_env(job.child_env), **popen_extra)
@@ -334,7 +356,7 @@ def _outcome(config, cand, model, effort, name, run_dir, res, timed_out, returnc
     after = git_snapshot(_cd_of(name))
     if res.saw_work and not res.session:
         res.session = known
-    stderr_text = (run_dir / "stderr.log").read_text(errors="replace") if (run_dir / "stderr.log").exists() else ""
+    stderr_text = (run_dir / "stderr.log").read_text(encoding="utf-8", errors="replace") if (run_dir / "stderr.log").exists() else ""
     ok = returncode == 0 and not timed_out and not res.errors and bool(res.final)
     changed = changed_paths(before, after) if before is not None and after is not None else []
     if res.files and not changed:
@@ -350,7 +372,9 @@ def _outcome(config, cand, model, effort, name, run_dir, res, timed_out, returnc
     cost = res.cost if res.cost is not None else (apis.estimate_cost(config, model, res.tokens)
                                                   if p.kind == "api" and res.tokens else None)
     note_session(name, running=False, session=res.session)
-    return Outcome(kind, cand, model, effort, res, run_dir, elapsed, detail, cost, changed, stderr_text)
+    out = Outcome(kind, cand, model, effort, res, run_dir, elapsed, detail, cost, changed, stderr_text)
+    out.tracked = before is not None and after is not None
+    return out
 
 
 def _cd_of(name):
@@ -371,14 +395,14 @@ def run_oneshot(config, job, cand, model, effort, name, prompt):
                               for i, h in enumerate(history, 1))
         full = f"{earlier}\n\n### Follow-up request\n{prompt}"
     run_dir = new_turn_dir(name)
-    (run_dir / "prompt.md").write_text(full)
+    (run_dir / "prompt.md").write_text(full, encoding="utf-8")
     progress = run_dir / "progress.log"
-    with open(progress, "a") as f:
+    with open(progress, "a", encoding="utf-8") as f:
         f.write(f"[{store.now():%H:%M:%S}] started {cand.label()} -> {model} / {effort} / API call (no tools)\n")
     note_session(name, provider=p.name, account=cand.account, model=model, effort=effort, mode="oneshot",
                  cd=job.cd, run_dir=str(run_dir), pid=os.getpid(), running=True)
     payload = {"action": "call", "model": model, "effort": effort, "prompt": full,
-               "schema": json.loads(Path(job.schema).read_text()) if job.schema else None,
+               "schema": json.loads(Path(job.schema).read_text(encoding="utf-8")) if job.schema else None,
                "progress_file": str(progress), "rate_wait_max": config.get("rate_limit_wait_max_seconds", 60)}
     start = time.time()
     with LiveEcho(run_dir, not job.quiet):
@@ -389,9 +413,9 @@ def run_oneshot(config, job, cand, model, effort, name, prompt):
         except RuntimeError as e:
             r = {"ok": False, "error_type": "setup", "error": str(e)}
     elapsed = time.time() - start
-    with open(progress, "a") as f:
+    with open(progress, "a", encoding="utf-8") as f:
         f.write(f"[{store.now():%H:%M:%S}] " + ("done" if r.get("ok") else f"error: {one_line(r.get('error'), 300)}") + "\n")
-    (run_dir / "result.json").write_text(json.dumps(r, indent=2, ensure_ascii=False))
+    (run_dir / "result.json").write_text(json.dumps(r, indent=2, ensure_ascii=False), encoding="utf-8")
     res = Result()
     res.final, res.usage, res.tokens = r.get("text", ""), r.get("usage", ""), r.get("tokens")
     if not r.get("ok"):
@@ -547,7 +571,8 @@ def report(out, tried, name, job, state):
     if tried:
         print("- skipped: " + " | ".join(tried))
     print(f"- ran on: {c.provider.name} / account {'default' if c.account == 'main' else c.account} / model {out.model} / effort {out.effort}"
-          + (" / API call" if job.oneshot and c.provider.kind == "api" else f" / mode {job.mode}"))
+          + (" / API call" if job.oneshot and c.provider.kind == "api" else
+             f" / mode {'read-only + ' + ', '.join(job.writes or []) if getattr(job, 'read_only', False) else job.mode}"))
     print(f"- name: {name}  (continue: foreman send {name} · conversation: foreman show {name})")
     print(f"- folder: {job.cd}")
     if out.res.usage:
@@ -578,7 +603,7 @@ def report(out, tried, name, job, state):
 def read_prompt(prompt_words, prompt_file):
     parts = []
     if prompt_file:
-        parts.append(Path(prompt_file).read_text())
+        parts.append(Path(prompt_file).read_text(encoding="utf-8"))
     words = [w for w in (prompt_words or []) if w != "-"]
     if words:
         parts.append(" ".join(words))

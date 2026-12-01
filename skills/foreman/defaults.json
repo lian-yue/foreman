@@ -15,7 +15,9 @@
     "allow": [],
     "deny": ["cmd:git push*", "cmd:*git push *", "cmd:rm -rf /*", "cmd:sudo *", "cmd:*curl *| *sh*", "cmd:*mkfs*", "cmd:*dd if=*of=/dev/*"],
     "timeout_seconds": 600,
-    "on_timeout": "deny"
+    "on_timeout": "deny",
+    "read_only_commands": ["ls*", "cat *", "head *", "tail *", "wc *", "grep *", "rg *", "fd *", "find *", "tree*", "pwd", "echo *", "which *", "type *", "file *", "stat *", "du *", "df*", "sort *", "uniq *", "cut *", "tr *", "jq *", "awk *", "sed -n *", "diff *", "cmp *", "git log*", "git show*", "git diff*", "git status*", "git blame*", "git branch*", "git rev-parse*", "git ls-files*", "git grep*", "go list*", "go doc*", "go vet*", "go version", "node -v", "python3 --version", "cargo tree*", "npm ls*"],
+    "write_markers": [">", "| sh", "|sh", "| bash", "-delete", "-exec", "--exec", " rm ", " mv ", " cp ", "tee ", "touch ", "mkdir ", "sed -i", "chmod ", "chown ", "git commit", "git checkout", "git switch", "git reset", "git stash", "git apply", "git push", "git rebase", "git merge", "-o ", "--output"]
   },
   "efforts": ["medium", "high", "xhigh"],
   "platforms": {
