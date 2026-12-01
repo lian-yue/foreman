@@ -127,7 +127,7 @@ class ApprovalsAndScopes(unittest.TestCase):
         self.assertEqual(approval.by_rules({}, j, R("edit", "", paths=["pkg/x/a.go"]))[0], "allow")
         self.assertEqual(approval.by_rules({}, j, R("edit", "", paths=["/tmp/scratch"]))[0], "allow")
         self.assertIsNone(approval.by_rules({}, j, R("edit", "", paths=["pkg/y/b.go"]))[0])     # passed on
-        self.assertEqual(approval.by_rules({}, self.job(mode="read"), R("edit", "", paths=["a"]))[0], "deny")
+        self.assertFalse(approval.decide({}, self.job(mode="read"), R("edit", "", paths=["a"]), "t", lambda m: None)[0])
         cfg = {"approval": {"allow": ["cmd:go test *"]}}
         self.assertEqual(approval.by_rules(cfg, j, R("execute", "", command="go test ./..."))[0], "allow")
 
