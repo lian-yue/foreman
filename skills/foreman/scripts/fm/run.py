@@ -18,13 +18,14 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
-from . import acp, apis, approval, catalog, claude_host, codex_server, errors, inbox, models, routing, status, store
+from . import acp, apis, approval, catalog, claude_host, codex_server, consult, errors, inbox, models, routing, status, store
 from .backends import BACKENDS, ProgressLog, Result, one_line
 from .gitdiff import changed_paths, git_snapshot
 from .providers import AUTH_RE
 from .request import host_platform, is_self
 
 EXIT_OK, EXIT_FAILED, EXIT_NONE, EXIT_QUOTA, EXIT_AUTH, EXIT_NOT_ASKED, EXIT_SELF = 0, 1, 3, 4, 5, 6, 7
+EXIT_QUESTION = 9            # paused: the agent asked the dispatcher something; answer with `foreman send`
 
 
 class Outcome:
@@ -35,6 +36,7 @@ class Outcome:
         self.run_dir, self.elapsed, self.detail, self.cost = run_dir, elapsed, detail, cost
         self.changed, self.stderr = list(changed), stderr
         self.tracked = False         # whether file changes could be seen (a git repository)
+        self.question, self.ask_who = None, None   # a question the agent asked the dispatcher (paused)
 
 
 # ---------------------------------------------------------------- sessions and transcripts
@@ -564,13 +566,26 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
             mode_label = "oneshot" if job.oneshot and cand.provider.kind == "api" else job.mode
             note_session(name, turns=load_sessions().get(name, {}).get("turns", 0) + 1)
             append_transcript(name, out, prompt, mode_label)
-            # Messages sent while it ran and not taken by the agent itself: the next turns, same
-            # agent, same conversation.
+            # Next turns of the same conversation: messages sent while it ran (not taken by the agent
+            # itself), else the answer to a question the agent ended with (consult chain; a question
+            # for the dispatcher pauses the run instead).
+            rounds, max_rounds = 0, int((config.get("consult") or {}).get("max_rounds", 8))
+            say = (lambda m: None) if job.quiet else (lambda m: print(f"[{store.now():%H:%M:%S}] {m}", file=sys.stderr, flush=True))
             while out.kind in ("ok", "failed") and (out.res.session or mode_label == "oneshot"):
                 msgs = inbox.take(name)
-                if not msgs:
-                    break
-                prompt = inbox.joined(msgs)
+                if msgs:
+                    prompt = inbox.joined(msgs)
+                else:
+                    question = consult.question_in(config, out.res.final)
+                    if not question or rounds >= max_rounds:
+                        break
+                    answer, who = consult.answer(config, job, question, say)
+                    if answer is None:
+                        if who != "none":
+                            out.question, out.ask_who = question, who
+                        break
+                    rounds += 1
+                    prompt = f"Answer to your question (from {who}):\n\n{answer}"
                 job.resume = "history" if mode_label == "oneshot" else out.res.session
                 out = attempt(config, job, cand, out.model, out.effort, name, prompt)
                 if out.cost:
@@ -585,6 +600,8 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
 def exit_code(out):
     if out is None:
         return EXIT_NONE
+    if out.question:
+        return EXIT_QUESTION
     return {"ok": EXIT_OK, "quota": EXIT_QUOTA, "auth": EXIT_AUTH}.get(out.kind, EXIT_FAILED)
 
 
@@ -632,6 +649,9 @@ def report(out, tried, name, job, state):
             print(f"- {e}")
     print("\n### Answer" + (" (partial: timed out)" if out.kind == "timeout" else ""))
     print(res.final or "(no answer)")
+    if out.question:
+        print(f"\n### QUESTION for you (the run is paused)\n{out.question}\n\n"
+              f"{consult.hint(out.ask_who or 'host')}; reply with: foreman send {name} \"<your answer>\"")
 
 
 def read_prompt(prompt_words, prompt_file):

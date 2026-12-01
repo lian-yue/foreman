@@ -54,6 +54,14 @@ def cmd_run(args):
     prompt = runner.read_prompt(args.prompt, args.prompt_file)
     if not prompt:
         die("no task given (pass text, pipe stdin, or use --prompt-file)")
+    for f in args.context or []:
+        # What the dispatcher knows that the agent can't find in the folder: a summary of the
+        # conversation, decisions, findings so far (like forking a subagent with context).
+        try:
+            text = Path(f).expanduser().read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            die(f"--context {f}: {e}")
+        prompt = f"## Context from the dispatcher ({Path(f).name})\n\n{text.strip()}\n\n## Task\n\n{prompt}"
     efforts = config.get("efforts", ["medium", "high", "xhigh"])
     spec = None
     if args.use or args.agent:
@@ -127,7 +135,7 @@ def cmd_run(args):
     job = argparse.Namespace(mode=args.mode, cd=str(Path(args.cd).expanduser().resolve()), add_dir=args.add_dir,
                              image=args.image, schema=args.schema, resume=None, quiet=args.quiet,
                              oneshot=args.oneshot, files=args.file, approve=args.approve, writes=args.writes,
-                             allow_rules=[],
+                             allow_rules=[], consult=consult_chain(args.consult) if args.consult else None,
                              timeout=args.timeout or (config.get("tier_timeout_seconds", {}).get(tier) if tier else
                                                       int(config.get("default_timeout_seconds", 1800))))
     if not Path(job.cd).is_dir():
@@ -144,7 +152,10 @@ def cmd_run(args):
                                   lambda m: print(m, file=sys.stderr, flush=True))
     if err:
         die(err, workspace.EXIT_CONFLICT)
-    runner.note_session(name, approve=args.approve, writes=args.writes, cd=job.cd, add_dir=args.add_dir,
+    from fm import consult as consult_mod
+    if consult_mod.chain_of(config, job) != ["none"]:
+        prompt = f"{prompt}\n\n{consult_mod.preamble(config, job)}"
+    runner.note_session(name, approve=args.approve, writes=args.writes, cd=job.cd, add_dir=args.add_dir, consult=job.consult,
                         read_only=getattr(job, "read_only", False), home_folder=str(store.START[0].resolve()),
                         isolation=getattr(job, "isolation", None))
     try:
@@ -191,7 +202,8 @@ def cmd_send(args):
                              schema=None, resume="history" if oneshot else rec["session"], quiet=args.quiet,
                              oneshot=oneshot, files=args.file, timeout=args.timeout,
                              approve=args.approve or rec.get("approve"), writes=rec.get("writes"), allow_rules=[],
-                             read_only=bool(rec.get("read_only")) and not args.mode)
+                             read_only=bool(rec.get("read_only")) and not args.mode,
+                             consult=consult_chain(args.consult) if args.consult else rec.get("consult"))
     job.add_dir = rec.get("add_dir")
     if p.name == "grok" and job.mode != rec.get("mode", "write"):
         die(f"grok keeps a conversation's sandbox ({rec.get('mode')}); start a new run for --mode {job.mode}")
@@ -553,7 +565,7 @@ def approval_chain(text, config, providers):
     forms (model:sol, self:opus, host...) pass as they are; a model that names nothing is refused."""
     chain = []
     for part in [p.strip() for p in re.split(CHAIN_SPLIT, text) if p.strip()]:
-        part = re.sub(r"^(用|让|交给|给|由|by|with)\s*", "", part).strip()
+        part = re.sub(r"^(?:(?:先|用|让|交给|给|由|问|找|请|by|with|ask)\s*)+", "", part).strip()
         part = re.sub(r"\s*(来审批|来审核|来审|审批|审核|审|review)$", "", part).strip()
         if not part:
             continue
@@ -596,6 +608,30 @@ def cmd_approval(args):
     print("approval chain: " + " > ".join(a.get("chain") or ["auto"]))
     print("allow rules: " + (", ".join(a.get("allow") or []) or "-") + " · deny rules: " + (", ".join(a.get("deny") or []) or "-")
           + f" · unanswered after {a.get('timeout_seconds', 600)}s: {a.get('on_timeout', 'deny')}")
+
+
+def consult_chain(text):
+    """Plain words -> who answers agents' questions: "agy d neon 高, 然后你来" -> [model:agy d neon 高, host]."""
+    if re.fullmatch(r"\s*(none|不问|不要问|别问|no questions)\s*", text, re.I):
+        return ["none"]
+    config, providers = setup()
+    chain = approval_chain(text, config, providers)
+    bad = [c for c in chain if c in ("auto", "rules", "allow", "deny")]
+    if bad:
+        die(f"{', '.join(bad)} can't answer questions; use model:<request>, host, self[:model] or none")
+    return chain
+
+
+def cmd_consult(args):
+    """Show / set / reset who answers agents' questions, from plain words."""
+    if args.action == "reset":
+        store.update_config(lambda c: c.pop("consult", None), _scope(args))
+    elif args.action == "set":
+        chain = consult_chain(" ".join(args.rest))
+        store.update_config(lambda c: c.setdefault("consult", {}).__setitem__("chain", chain), _scope(args))
+    c = store.load_config().get("consult") or {}
+    print("questions answered by: " + " > ".join(c.get("chain") or ["host"])
+          + f" · marker {c.get('marker', 'QUESTION:')} · at most {c.get('max_rounds', 8)} per run")
 
 
 def cmd_tiers(args):
@@ -1010,6 +1046,10 @@ def main():
     r.add_argument("--isolate", choices=["worktree", "copy"], help="run in its own git worktree/branch or a copy")
     r.add_argument("--on-conflict", choices=["allow", "refuse", "wait", "isolate"],
                    help="when its write scope overlaps a running task (default: config conflict.on_conflict = allow)")
+    r.add_argument("--context", action="append", help="a file of what you know that the agent can't find "
+                                                        "(conversation summary, decisions, findings): goes before the task")
+    r.add_argument("--consult", help="who answers the agent's questions, in order, e.g. model:sol,host "
+                                     "(default: config consult.chain = host: the run pauses, exit 9); none = no asking")
     r.add_argument("--writes", action="append", help="extra folders/globs the agent may write without asking "
                                                        "(its folder and the temp folders always)")
     r.add_argument("--file", action="append", help="one-shot API: attach a file's text")
@@ -1025,6 +1065,7 @@ def main():
     sd.add_argument("--timeout", type=int, default=1800)
     sd.add_argument("--quiet", action="store_true")
     sd.add_argument("--approve", help="approval chain for this turn (default: the conversation's)")
+    sd.add_argument("--consult", help="who answers its questions from now on (default: the conversation's)")
     sd.add_argument("--now", action="store_true", help="the conversation is running: interrupt its current turn "
                                                        "and take this message at once (default: at its next point)")
     sd.add_argument("--on-conflict", choices=["allow", "refuse", "wait", "isolate"])
@@ -1103,6 +1144,11 @@ def main():
     apv.add_argument("rest", nargs="*", help='approvers in order: "auto, 自己的 opus", "rules, sol, host"')
     apv.add_argument("--project", action="store_true", help="this project's approvals (.foreman/config.json)")
     apv.set_defaults(fn=cmd_approval)
+    cs = sub.add_parser("consult", help="show | set | reset who answers agents' questions (plain words)")
+    cs.add_argument("action", choices=["show", "set", "reset"])
+    cs.add_argument("rest", nargs="*", help='in order: "gemini neon 高, 你来", "自己的 opus", "none"')
+    cs.add_argument("--project", action="store_true")
+    cs.set_defaults(fn=cmd_consult)
     t = sub.add_parser("tiers", help="the routing table per tier")
     t.set_defaults(fn=cmd_tiers)
 

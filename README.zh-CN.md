@@ -27,6 +27,7 @@ Grok 和 Cursor 已支持，但默认关闭（`platforms.<名称>.enabled`）。
 - **只读模式**：`--mode read` 用于一切不该改动东西的工作（审计、审查、调研、问答、分析、规划），各平台都真正只读；可以加 `--writes` 指定少数可写的地方（支持通配，如 `'**/.cache/**'` 表示各级目录下的 `.cache`），临时目录始终可写，其他地方的修改一律拒绝。
 - **统一审批链**：所有平台的权限请求走同一条链，审批者按你配的顺序：`rules`（规则）、`auto`（信任平台沙箱）、`allow` / `deny`、`model:<任意模型>`（让某个模型审）、`host`（派活的智能体或你本人，用 `foreman approvals / approve / deny`）。agy、Cursor 走 ACP，Claude Code 走它的 host 审批，Codex 走它的 app-server；Grok 没有可接管的接口，在自己的沙箱里运行。
 - **认得自己**：foreman 所在的平台加上它登录的那个账号就是「自己」，不分桌面版还是 CLI。请求命中自己（在 Claude Code 里说 `opus`、在 Codex 里说 `sol`）就用宿主自己的 subagent；只有同平台的另一个账号（如 `claude work`）或别的平台才通过 foreman 调用 CLI。
+- **像自己的 subagent 一样交接和商量**：`--context <文件>` 把你知道的（对话摘要、已定的事、已有结论）交给它。它需要决定时以 `QUESTION: ...` 结尾提问，由你设定的链来回答（`consult set`、`--consult`）：别的模型马上回答，或者交回派活的智能体（任务暂停，退出码 9，用 `foreman send` 回答后继续），它可以先和你、自己的 subagent 或别的 agent 商量再答。
 - **运行中插入消息**：任务在跑时 `foreman send <名字>` 把消息交给它：默认在下一个节点（Codex 插进当前这一轮；其他平台在当前这一轮结束后、同一个对话里接着处理），`--now` 打断当前这一轮立刻处理。
 - **实时输出**：任务运行时每一步（执行的命令、智能体说的话、错误）实时打印到 stderr，终端或智能体的命令面板里直接能看到。
 - **账号尽量共用配置**：开关 `share_main_setup` 默认开，额外账号通过链接尽量共用主账号的配置、插件、skills、规则和 MCP 设置；登录凭证和聊天记录始终各自独立。关掉（全局，或 `foreman account share <平台> <名字> off` 单个账号）就是完全独立的目录。
