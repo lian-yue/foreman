@@ -6,7 +6,7 @@
   "rate_limit_wait_max_seconds": 60,
   "default_timeout_seconds": 1800,
   "conflict": {
-    "on_conflict": "refuse",
+    "on_conflict": "allow",
     "isolate": "worktree"
   },
   "approval": {

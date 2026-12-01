@@ -809,8 +809,8 @@ def main():
     r.add_argument("--approve", help="approval chain for this run, e.g. rules,model:sol,host (default: config "
                                      "approval.chain); approvers: rules auto allow deny host model:<request>")
     r.add_argument("--isolate", choices=["worktree", "copy"], help="run in its own git worktree/branch or a copy")
-    r.add_argument("--on-conflict", choices=["refuse", "wait", "isolate"],
-                   help="when its write scope overlaps a running task (default: config conflict.on_conflict = refuse)")
+    r.add_argument("--on-conflict", choices=["allow", "refuse", "wait", "isolate"],
+                   help="when its write scope overlaps a running task (default: config conflict.on_conflict = allow)")
     r.add_argument("--writes", action="append", help="extra folders/globs the agent may write without asking "
                                                        "(its folder and the temp folders always)")
     r.add_argument("--file", action="append", help="one-shot API: attach a file's text")
@@ -826,7 +826,7 @@ def main():
     sd.add_argument("--timeout", type=int, default=1800)
     sd.add_argument("--quiet", action="store_true")
     sd.add_argument("--approve", help="approval chain for this turn (default: the conversation's)")
-    sd.add_argument("--on-conflict", choices=["refuse", "wait", "isolate"])
+    sd.add_argument("--on-conflict", choices=["allow", "refuse", "wait", "isolate"])
     sd.set_defaults(fn=cmd_send)
     pt = sub.add_parser("patch", help="the changes of an isolated run (worktree or copy) as a diff")
     pt.add_argument("name")

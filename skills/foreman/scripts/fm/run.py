@@ -17,7 +17,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
-from . import acp, apis, approval, catalog, claude_host, errors, models, routing, status, store
+from . import acp, apis, approval, catalog, claude_host, codex_server, errors, models, routing, status, store
 from .backends import BACKENDS, ProgressLog, Result, one_line
 from .gitdiff import changed_paths, git_snapshot
 from .providers import AUTH_RE
@@ -237,11 +237,15 @@ def run_cli(config, job, cand, model, effort, name, prompt):
         # Approvals: over ACP where the platform speaks it; elsewhere its own sandbox governs the run.
         via_acp = approval.intercepts(config, job) and p.backend in acp.ACP_COMMAND
         via_host = approval.intercepts(config, job) and p.backend == "claude"
-        if approval.intercepts(config, job) and not via_acp and not via_host:
+        via_codex = approval.intercepts(config, job) and p.backend == "codex"
+        if approval.intercepts(config, job) and not (via_acp or via_host or via_codex):
             cand.notes.append(f"{p.backend} has no approval interface foreman can answer: it ran under its own "
                               f"sandbox for mode {job.mode}")
         if via_acp:
             build, parse, cmd, stdin_text = None, None, list(acp.ACP_COMMAND[p.backend]), None
+        elif via_codex:
+            build, parse, stdin_text = None, None, None
+            cmd = codex_server.server_command(job)
         else:
             build, parse = BACKENDS[p.backend]
             cmd, stdin_text = build(job, model, run_dir, prompt)
@@ -255,11 +259,15 @@ def run_cli(config, job, cand, model, effort, name, prompt):
     known = getattr(job, "preset_session", None) or (job.resume if job.resume not in (None, "last") else None)
     note_session(name, provider=p.name, account=cand.account, model=model, effort=effort, mode=job.mode, cd=job.cd,
                  run_dir=str(run_dir), pid=os.getpid(), running=True, session=known)
-    if via_acp:
+    if via_acp or via_codex:
         echo = LiveEcho(run_dir, not job.quiet).__enter__()
         before, start = git_snapshot(job.cd), time.time()
-        res, timed_out, returncode = acp.run(config, job, p.backend, model, prompt, run_dir, scrub_env(job.child_env),
-                                             lambda s: note_session(name, session=s), kill_tree)
+        if via_acp:
+            res, timed_out, returncode = acp.run(config, job, p.backend, model, prompt, run_dir, scrub_env(job.child_env),
+                                                 lambda s: note_session(name, session=s), kill_tree)
+        else:
+            res, timed_out, returncode = codex_server.run(config, job, model, prompt, run_dir, scrub_env(job.child_env),
+                                                          lambda s: note_session(name, session=s), kill_tree)
         echo.__exit__()
         return _outcome(config, cand, model, effort, name, run_dir, res, timed_out, returncode, before, start, known)
     progress = ProgressLog(run_dir, p.backend, lambda s: note_session(name, session=s),

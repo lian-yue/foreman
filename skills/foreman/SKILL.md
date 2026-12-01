@@ -36,7 +36,7 @@ foreman watch <name> -f                                      # live progress
 foreman sessions
 ```
 
-Run long tasks in the background and read `foreman show` / `watch` instead of waiting blind. Exit codes: 0 ok · 1 failed / timed out · 3 nothing available (the report says why each candidate was skipped: use your own subagent) · 4 quota hit · 5 not signed in · 6 API not asked for · 7 names your own platform · 8 write scope overlaps a running task.
+Run long tasks in the background and read `foreman show` / `watch` instead of waiting blind. Exit codes: 0 ok · 1 failed / timed out · 3 nothing available (the report says why each candidate was skipped: use your own subagent) · 4 quota hit · 5 not signed in · 6 API not asked for · 7 names your own platform · 8 write scope overlaps a running task (only with --on-conflict refuse).
 
 ## Quota, accounts, availability
 
@@ -52,7 +52,8 @@ Run long tasks in the background and read `foreman show` / `watch` instead of wa
 
 ## Planning parallel work: no conflicts
 
-Plan writing tasks so they never touch the same files, the way you would brief your own subagents: give each a folder or files of its own with `--writes <subfolder or glob>` (its writable folders; default: its whole folder; the temp folders always). foreman locks each writing run's scope while it runs and refuses (exit 8) a run whose scope overlaps a running one, naming the holder. When work can't be split cleanly, pick a way to keep it apart:
+Plan writing tasks so they don't step on each other, the way you brief your own subagents: say in each brief what it touches, and narrow it with `--writes <subfolder or glob>` when it should only write there (default: its whole folder; the temp folders always). Overlapping scopes are fine when the plan keeps the work apart — two runs may both be allowed the whole folder; foreman only notes who else writes there (`conflict.on_conflict` = `allow`). When work can't be kept apart by planning, choose:
+- `--on-conflict refuse`: stop (exit 8) if a running task writes the same place;
 - `--on-conflict wait`: queue behind the other run;
 - `--isolate worktree`: its own git worktree on branch `foreman/<name>` (from the current commit), merged back afterwards (`foreman patch <name> | git apply`, or commit there and merge);
 - `--isolate copy`: a copy of the folder (uncommitted changes included); `foreman patch <name>` gives its diff;
@@ -66,7 +67,7 @@ What an agent may do is decided by one approval chain for every platform (config
 - `auto`: allow, trusting the platform's sandbox for the mode. `allow` / `deny`: always.
 - `model:<request>`: a model judges it — any platform, account or model you can name (`model:sol`, `model:grok`, `model:anthropic api opus 中`).
 - `host`: you decide. The request shows in the run's live output and in `foreman approvals`; review it yourself or with your own subagent, then `foreman approve <name> <id|all> [--always]` or `foreman deny <name> <id|all> [reason]`. The user can answer the same way. Unanswered after `approval.timeout_seconds` → `on_timeout` (deny).
-Example: `--approve rules,model:sol,host`. The default chain `auto` intercepts nothing (each platform's own sandbox, as before). agy and Cursor are asked over ACP, Claude Code over its host permission prompts; Codex and Grok have no interface foreman can answer, so they run under their own sandbox and the report says so. When an agent says it needs something outside its permissions, it asks through this chain; decide it there rather than widening the run.
+Example: `--approve rules,model:sol,host`. The default chain `auto` intercepts nothing (each platform's own sandbox, as before). agy and Cursor are asked over ACP, Claude Code over its host permission prompts, Codex over its app-server; Grok has no interface foreman can answer, so it runs under its own sandbox and the report says so. When an agent says it needs something outside its permissions, it asks through this chain; decide it there rather than widening the run.
 
 ## Keep tasks small
 
