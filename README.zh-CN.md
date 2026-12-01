@@ -1,8 +1,15 @@
 # foreman
 
+<a href="https://skills.sh/lian-yue/foreman"><img alt="skills.sh" src="https://skills.sh/b/lian-yue/foreman?style=for-the-badge" height="28"></a>
+
 [English](README.md)
 
-foreman 让编码智能体像派活给自己的 subagent 一样，把任务交给别的编码智能体，拿回一份干净的报告。它按 [Agent Skills](https://agentskills.io) 格式编写，附一个小的 Python 命令行（Python 3.9+；调用各 CLI 平台只用标准库），支持 Linux、macOS、Windows。
+foreman 让编码智能体像派活给自己的 subagent 一样，把任务交给别的编码智能体，拿回一份干净的报告。它按 [Agent Skills](https://agentskills.io) 格式编写，附一个小的 Python 命令行（Python 3.9+；调用各 CLI 平台只用标准库），支持 Linux、macOS、Windows。安装方式任选（见[安装](#安装)）：
+
+- 用 [skills.sh](https://skills.sh) 的 skills 命令行一条命令安装；
+- 对智能体说一句「帮我安装 https://github.com/lian-yue/foreman」，让它自己装；
+- 克隆仓库后运行 `install.py`；
+- 或者手工复制技能目录。
 
 支持的平台：Codex、Claude Code、Google Antigravity（agy）、Grok Build、Cursor，以及 OpenAI / Anthropic / Gemini / xAI API 和任意兼容 OpenAI 的接口（可自定义 base URL）。
 
@@ -22,14 +29,165 @@ Grok 和 Cursor 已支持，但默认关闭（`platforms.<名称>.enabled`）。
 - **认得自己**：foreman 所在的平台加上它登录的那个账号就是「自己」，不分桌面版还是 CLI。请求命中自己（在 Claude Code 里说 `opus`、在 Codex 里说 `sol`）就用宿主自己的 subagent；只有同平台的另一个账号（如 `claude work`）或别的平台才通过 foreman 调用 CLI。
 - **实时输出**：任务运行时每一步（执行的命令、智能体说的话、错误）实时打印到 stderr，终端或智能体的命令面板里直接能看到。
 - **账号尽量共用配置**：开关 `share_main_setup` 默认开，额外账号通过链接尽量共用主账号的配置、插件、skills、规则和 MCP 设置；登录凭证和聊天记录始终各自独立。关掉（全局，或 `foreman account share <平台> <名字> off` 单个账号）就是完全独立的目录。
-
 - **按三个字段找账号**（run、status、usage、pause、resume、clear 都一样，任意一个字段就能命中，也能组合）：平台（带不带 api，如 `agy`、`gemini api`）、账号目录名（默认那个叫 default / main / 默认）、平台账号本身（邮箱、@ 前面的部分、用户名或你起的名字），不限语言和说法地模糊命中：任意一部分（「大概 hi」「abc 那个」「something like dfg」）、拼写相近，或通配 `hi*`、`*abcd*`；对不上任何名字的词自动忽略。厂商词等于它的平台：「gemini c 那个账号」就是 agy 的 c。命中多个就都算。
 - **随时查看**：`status [任意字段…] --quota` 按账号看：邮箱、是否登录、能不能用及原因、剩余额度百分比和重置时间、冷却、最近一次 429 及等待、最近登录失败、上次登录及再次登录日期（设了 `platforms.<平台>.login_max_days` 时）、暂停、余额；`usage` 可按任意时间段（`--hours` / `--days` / `--since`）、按平台 / 账号 / 模型 / 强度 / 对话分组、按小时 / 天 / 周分桶统计 token、缓存占比、运行时长和费用；`config [键]` 看任一设置及它来自默认值还是你的配置，`config <键> <值>` 修改、`--unset` 恢复默认、`--paths` 看文件位置；另有 `tiers`、`models`、`account list`、`sessions`。
-
 - **一切靠配置，对话就能改**：默认值 `defaults.json` < 全局 `~/.config/foreman/config.json` < 项目 `.foreman/config.json`（从任务所在目录往上找）< 单次任务参数。`foreman config list` 列出每项的值和来自哪一层；`config` / `tier` / `approval` 修改（加 `--project` 写项目层），`--unset` / `reset` 恢复下一层的值。改行为不需要改 skill。
 
-安装、用法、配置位置和代码结构见 [README.md](README.md)；智能体读的是 [skills/foreman/SKILL.md](skills/foreman/SKILL.md)。
+## 环境要求
+
+- Python 3.9 或更新（`python3`；Windows 上是 `py` 或 `python`）。调用各 CLI 平台不需要别的 Python 包。
+- 想派活过去的智能体 CLI，照常安装并登录：`codex`、`claude`、`agy`（打开 Grok、Cursor 时还有 `grok`、`cursor-agent`）。每个都是可选的，没装的会自动跳过。
+- `git`：用于改动报告和 `--isolate worktree|copy`。
+- 只有用 OpenAI、Anthropic API 时，才需要在 foreman 自己的 venv 里装它们的 Python SDK（见[首次设置](#首次设置)）；Gemini API 不需要。
+
+## 安装
+
+### 让智能体安装
+
+对你的编码智能体（Claude Code、Codex、Antigravity 等）说一句就行：
+
+```text
+帮我安装 https://github.com/lian-yue/foreman
+```
+
+智能体读到这里时，按下面的步骤安装：
+
+1. **选范围。** 用户没说时装到当前用户，所有项目都能用；用户说只装到当前项目时，装到项目里。
+2. **本机有 Node.js 时用 skills 命令行。** `-a` 填你自己对应的智能体标识（如 `claude-code`、`codex`）；装到项目里时去掉 `-g`：
+
+   ```sh
+   npx skills add https://github.com/lian-yue/foreman --skill foreman -a claude-code -g -y
+   ```
+
+3. **没有 Node.js 时从克隆安装。** 把仓库克隆到一个会长期保留的位置（技能从那里运行脚本），再用下面的 `install.py` 链接进去；或者把整个 `skills/foreman` 目录复制到技能目录。
+4. **核对并告知。** 确认目标目录里有 `SKILL.md` 和 `scripts/foreman.py`，运行 `python3 <该目录>/scripts/foreman.py status`，告诉用户装在哪里、要不要重启智能体、哪些平台已就绪，以及怎么用（见[用法](#用法)）。
+
+安装不会执行技能里的任何代码。使用时会在你的机器上运行 `scripts/foreman.py`，由它启动你派活过去的那些智能体 CLI。
+
+### skills 命令行
+
+用 [skills 命令行](https://github.com/vercel-labs/skills)（[skills.sh](https://skills.sh)）安装：
+
+```sh
+npx skills add lian-yue/foreman --skill foreman
+```
+
+常用选项：
+
+| 选项 | 作用 |
+| --- | --- |
+| `-l`、`--list` | 只列出仓库里的技能，不安装 |
+| `-g`、`--global` | 装到当前用户，而不是当前项目 |
+| `-a`、`--agent <智能体>` | 指定智能体，例如 `claude-code`、`codex` |
+| `--copy` | 复制文件，而不是软链接到智能体目录 |
+| `-y`、`--yes` | 跳过确认 |
+
+装好之后：
+
+```sh
+npx skills list
+```
+
+```sh
+npx skills update foreman
+```
+
+```sh
+npx skills remove foreman
+```
+
+### install.py
+
+克隆仓库后，`install.py` 会把 `skills/foreman` 链接（或复制）到它找到的每个智能体的技能目录：
+
+```sh
+git clone https://github.com/lian-yue/foreman ~/foreman
+python3 ~/foreman/install.py
+```
+
+| 智能体 | 技能目录 |
+| --- | --- |
+| Claude Code | `~/.claude/skills/` |
+| Codex | `~/.codex/skills/`（或 `$CODEX_HOME/skills/`） |
+| Grok Build | `~/.grok/skills/`（或 `$GROK_HOME/skills/`） |
+| Antigravity 及其他支持 Agent Skills 的智能体 | `~/.agents/skills/` |
+
+| 选项 | 作用 |
+| --- | --- |
+| `--agents claude,codex` | 只装这些（`claude`、`codex`、`grok`、`agents`），默认装到找到的全部 |
+| `--copy` | 复制而不是链接（Windows 没有软链接权限时） |
+| `--force` | 替换已有的同名技能（默认不动它） |
+| `--name <名字>` | 换一个目录名安装 |
+| `--dry-run` | 只显示会做什么 |
+
+用链接方式安装时，`git -C ~/foreman pull` 一次更新所有智能体。
+
+### 手工安装
+
+把整个 `skills/foreman` 目录复制到智能体的技能目录（例如 `~/.claude/skills/foreman`）。
+
+### 不会自动加载技能的智能体
+
+技能就是一个 `SKILL.md` 加一个 Python 脚本，能读文件、能运行命令的智能体都能用。把 `skills/foreman` 放到它能读的地方，然后说：
+
+```text
+读 skills/foreman/SKILL.md，用 foreman 把这个任务交给别的智能体。
+```
+
+### 卸载
+
+删掉技能目录（或 `npx skills remove foreman`）。foreman 自己的数据要你自己删：配置在 `~/.config/foreman/`，数据在 `~/.local/share/foreman/`（key、余额、对话、额外账号的登录），缓存在 `~/Library/Caches/foreman` 或 `~/.cache/foreman`。
+
+## 首次设置
+
+命令行是 `python3 <技能目录>/foreman/scripts/foreman.py`（下面写作 `foreman`；建个别名或在 `~/.local/bin` 放个链接会方便些）。
+
+1. **看哪些已就绪：** `foreman status --quota` 列出每个平台、它的账号、登录、额度以及什么挡着它。
+2. **默认账号**就是各 CLI 自己的登录，原样使用：没登录的话照常登录 `codex`、`claude`、`agy`。
+3. **同一平台再加账号**（可选）：`foreman account add agy b`，然后在终端里 `foreman account login agy b`，用那个账号登录（没有浏览器的机器上 CLI 会打印一个链接：在任意电脑上打开，再把授权码贴回去）。`foreman account label agy b` 记下它的邮箱；两个账号像是同一个登录时 `foreman status` 会提醒。
+4. **API**（可选，只在你点名时使用）：key 用管道传入，不要写在命令行上：`echo "$KEY" | foreman key openai-api`（中转或兼容接口可加 `--base-url`）。用 OpenAI、Anthropic API 时先建一次 SDK venv：
+
+   ```sh
+   python3 -m venv ~/.local/share/foreman/venv && ~/.local/share/foreman/venv/bin/pip install anthropic openai
+   ```
+
+   想跟踪花费就说一下余额：`foreman balance openai-api 50`。
+5. **从旧版 foreman（`~/.claude/foreman`）迁移：** `foreman migrate` 导入它的额外 agy 账号（登录留在原处）、API key 和余额，不改动旧版。
+
+## 用法
+
+直接对智能体说，例如：
+
+- 「用 foreman 把 `pkg/x` 里失败的测试修好。」（难度由智能体判断，按难度路由表分配）
+- 「用 agy c neon 高 只读审查 `pkg/y` 的并发问题。」
+- 「交给 sol 超高，只准写 `internal/cache`。」
+- 「用 foreman 只读审计 `./server`，报告可以写到 `.cache/` 下面。」
+- 「用 cursor opus… / gemini api carbon… / anthropic api opus…」（API 只在你点名时用）
+- 「额度还剩多少？」「agy c 最近 24 小时干了什么？」「暂时不用 agy b。」「b 额度有了。」
+- 「审批用 auto，然后你自己的 opus。」「这个项目超难用 astra。」「路由恢复默认。」
+
+智能体会把这些换成 foreman 命令（对照表在 SKILL.md 里）。也可以直接用：
+
+```sh
+foreman run --tier medium -C /abs/repo "修好 pkg/x 里失败的测试，最后给出改动摘要和测试输出"
+foreman run --use "agy c neon 高" --mode read "审查 pkg/y 的并发问题"
+foreman run --use "sol 超高" --writes internal/cache "..."
+foreman send <名字> "再补一个回归测试";  foreman show <名字>;  foreman watch <名字> -f
+foreman status --quota;  foreman status "gemini c 那个账号";  foreman usage --days 7 --by account,model
+foreman config list;  foreman tier set ultra "astra 超高, agy neon 超高";  foreman approval set "auto, 自己的 opus"
+foreman account add agy d;  foreman account order agy c,main;  foreman pause agy/b;  foreman clear agy/b
+```
+
+## 已知限制
+
+- agy 和 Cursor 只能通过命令行参数接收任务说明：说明太长会超出系统限制（这时会换下一个候选），同机其他用户也能在 `ps` 里看到。长材料请放进文件让智能体去读。
+- 「改动的文件」是按整个仓库前后的 `git status` 对比得出的，同一仓库里并行的任务会看到彼此的改动。
+- API 的 agent 模式要把 key 放进智能体的环境变量（厂商 CLI 需要），智能体执行的命令理论上能把它打印出来。
+- 共享的文件（各平台的白名单）就是主账号的原文件：CLI 改写自己的设置时，所有共享它的账号都会变。不想受影响的账号用 `account share ... off`。
+- 同一台机器、同一个出口 IP，平台仍能看出这些账号来自同一设备；分开目录改变不了这一点。
+
+目录结构和测试见 [README.md](README.md#layout)；智能体读的是 [skills/foreman/SKILL.md](skills/foreman/SKILL.md)。
 
 ## 许可
 
-Apache-2.0
+[Apache-2.0](LICENSE)
