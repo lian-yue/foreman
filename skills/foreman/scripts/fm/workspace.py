@@ -1,11 +1,14 @@
-"""Where a writing run works, so parallel runs never step on each other.
+"""Where a writing run works, and what to do when parallel runs may touch the same files.
 
-Every run that may write registers its write scope (the --writes folders, else its whole folder)
-in the data dir's locks.json while it runs. A new run whose scope overlaps a live one is handled
-by its conflict policy (--on-conflict, config "conflict.on_conflict"):
-  refuse   (default) stop with exit 8 and say which run holds what: plan the work apart
+Keeping parallel work apart is the planner's job (brief each run with what it touches). foreman
+records each writing run's scope (the --writes folders, else its whole folder) in the data dir's
+locks.json while it runs, and when a new run's scope overlaps a live one it follows the conflict
+policy (--on-conflict, config "conflict.on_conflict"):
+  allow    (default) run anyway and say who else writes there: overlapping scopes are normal when
+           the plan already keeps the tasks apart (two runs may both be allowed the whole folder)
+  refuse   stop with exit 8 and say which run holds what
   wait     wait until the other run ends (bounded by the run's timeout)
-  isolate  run apart (below) instead of waiting
+  isolate  run apart (below) instead
 Isolation (--isolate, or chosen by `isolate`):
   worktree a git worktree on a new branch foreman/<name>, made from the current commit (changes not
            committed in the original checkout are not in it); the report names the branch to merge
@@ -136,7 +139,7 @@ def acquire(config, job, name, on_conflict, isolate_how, timeout, echo):
         note = isolate(job, name, isolate_how)
         return note, None                         # a folder of its own: nothing to lock against
     scope = scope_of(job)
-    policy = on_conflict or (config.get("conflict") or {}).get("on_conflict", "refuse")
+    policy = on_conflict or (config.get("conflict") or {}).get("on_conflict", "allow")
     deadline = time.time() + (timeout or 3600)
     while True:
         found = conflicts(name, scope)
@@ -144,6 +147,9 @@ def acquire(config, job, name, on_conflict, isolate_how, timeout, echo):
             lock(name, scope)
             return note, None
         desc = "; ".join(f"{other} (pid {rec['pid']}) writes {', '.join(rec['scope'])}" for other, rec, _ in found)
+        if policy == "allow":
+            lock(name, scope)
+            return f"other runs may write here too: {desc}", None
         if policy == "isolate":
             return isolate(job, name, (config.get("conflict") or {}).get("isolate", "worktree")), None
         if policy == "wait" and time.time() < deadline:
