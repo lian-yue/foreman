@@ -131,6 +131,19 @@ class ApprovalsAndScopes(unittest.TestCase):
         cfg = {"approval": {"allow": ["cmd:go test *"]}}
         self.assertEqual(approval.by_rules(cfg, j, R("execute", "", command="go test ./..."))[0], "allow")
 
+    def test_read_only_with_writable_globs(self):
+        from fm import approval
+        j = self.job(cd="/repo", mode="write", read_only=True, writes=["**/.cache/**"])
+        self.assertTrue(approval._writable("/repo/.cache/a", j))
+        self.assertTrue(approval._writable("/repo/x/y/.cache/b.log", j))
+        self.assertFalse(approval._writable("/repo/x/y.go", j))
+        self.assertFalse(approval._writable("/repo/.cachex/z", j))
+        self.assertFalse(approval._writable("/repo/x.go", self.job(cd="/repo", mode="read")))
+        ok, who, _ = approval.decide({}, j, approval.Request("edit", "", paths=["/repo/x.go"]), "t", lambda m: None)
+        self.assertEqual((ok, who), (False, "read-only"))
+        self.assertTrue(approval.glob_match("/r/c.go", "/r/**/*.go"))
+        self.assertFalse(approval.glob_match("/r/a/c.go", "/r/*.go"))
+
     def test_chain_order_and_end(self):
         from fm import approval
         said = []

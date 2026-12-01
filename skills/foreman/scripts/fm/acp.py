@@ -94,6 +94,7 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
     res = Result()
     progress = open(run_dir / "progress.log", "a")
     words = []                                    # the answer: text since the last tool call
+    denied = []
 
     def say(line):
         progress.write(f"[{now():%H:%M:%S}] {line}\n")
@@ -127,7 +128,9 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
                 paths=[loc.get("path") for loc in tc.get("locations") or [] if loc.get("path")]
                 or [v for k, v in raw.items() if k.lower() in ("path", "file_path", "targetfile", "absolutepath") and isinstance(v, str)],
                 raw=tc)
-            ok, _, _ = approval.decide(config, job, req, job.run_name, say)
+            ok, _, why = approval.decide(config, job, req, job.run_name, say)
+            if not ok:
+                denied.append(f"{req.kind}: {one_line(req.subject(), 120)} ({why})")
             options = params.get("options") or []
             want = ("allow_once", "allow_always") if ok else ("reject_once", "reject_always")
             pick = next((o for o in options if o.get("kind") in want), None)
@@ -166,6 +169,8 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
         flush()
         res.final = "".join(words).strip()
         stop = result.get("stopReason")
+        if not res.final and stop == "end_turn" and denied:
+            res.final = "(the agent ended its turn without a reply after these were denied: " + "; ".join(denied) + ")"
         if stop not in ("end_turn", None):
             res.errors.append(f"stopReason: {stop}")
         u = result.get("usage") or {}
