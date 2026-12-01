@@ -34,6 +34,7 @@ Grok and Cursor are supported but turned off by default (`platforms.<name>.enabl
 - **Read-only work.** `--mode read` for audits, reviews, research, questions, planning: read-only on every platform; `--writes '**/.cache/**'` (globs) leaves a few places writable, temp folders always; edits elsewhere are refused.
 - **One approval chain for every platform.** `rules`, `auto`, `allow`/`deny`, `model:<any model>` and `host` (you or the dispatching agent, via `foreman approvals / approve / deny`), in the order you configure. agy and Cursor are asked over ACP, Claude Code over its host permission prompts, Codex over its app-server; Grok runs under its own sandbox.
 - **Knows its host.** The platform foreman runs inside, signed in as its own account (desktop app or CLI alike), is "self": a request for it (`opus` inside Claude Code, `sol` inside Codex) goes to the host's own subagent. Only another account of that platform (`claude work`) or another platform runs through foreman.
+- **Messages while it runs.** `foreman send <name>` on a running task: by default at its next point (Codex: inside the current turn; others: right after the current turn, same conversation), or `--now` to interrupt the current turn and take it at once.
 - **Live output.** While a task runs, its steps (tools run, what the agent says, errors) stream to stderr, so a terminal or an agent host's command panel shows them as they happen.
 
 ## Requirements

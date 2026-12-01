@@ -18,7 +18,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
-from . import acp, apis, approval, catalog, claude_host, codex_server, errors, models, routing, status, store
+from . import acp, apis, approval, catalog, claude_host, codex_server, errors, inbox, models, routing, status, store
 from .backends import BACKENDS, ProgressLog, Result, one_line
 from .gitdiff import changed_paths, git_snapshot
 from .providers import AUTH_RE
@@ -327,11 +327,26 @@ def run_cli(config, job, cand, model, effort, name, prompt):
         for sig in ("SIGTERM", "SIGHUP"):
             if hasattr(signal, sig):
                 handlers[getattr(signal, sig)] = signal.signal(getattr(signal, sig), stop)
+        interrupted = False
         try:
-            proc.communicate(input=stdin_text, timeout=job.timeout or None)
-        except subprocess.TimeoutExpired:
-            kill_tree(proc)
-            timed_out = True
+            if stdin_text:
+                proc.stdin.write(stdin_text)
+                proc.stdin.close()
+            deadline = time.time() + job.timeout if job.timeout else None
+            while True:                            # wait, watching the timeout and messages sent with --now
+                try:
+                    proc.wait(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    if deadline and time.time() > deadline:
+                        kill_tree(proc)
+                        timed_out = True
+                        break
+                    if inbox.waiting(name, now_only=True):
+                        progress._write("you sent a message with --now: stopping this turn; it continues with it")
+                        kill_tree(proc)
+                        interrupted = True
+                        break
         except KeyboardInterrupt:
             kill_tree(proc)
             raise
@@ -342,6 +357,10 @@ def run_cli(config, job, cand, model, effort, name, prompt):
     echo.__exit__()
     res = Result()
     parse(run_dir, res)
+    if interrupted:                               # stopped for a --now message: not a failure
+        res.errors, res.incomplete = [], False
+        res.final = (res.final + "\n\n" if res.final else "") + "(stopped here for your message)"
+        return _outcome(config, cand, model, effort, name, run_dir, res, False, 0, before, start, known)
     if res.incomplete and not timed_out:
         res.errors.append("the agent's output stream ended before its final event")
     if res.plain_output and proc.returncode != 0:
@@ -542,8 +561,23 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
                 continue
             if out.kind == "quota":
                 after_quota(config, out)
+            mode_label = "oneshot" if job.oneshot and cand.provider.kind == "api" else job.mode
             note_session(name, turns=load_sessions().get(name, {}).get("turns", 0) + 1)
-            append_transcript(name, out, prompt, "oneshot" if job.oneshot and cand.provider.kind == "api" else job.mode)
+            append_transcript(name, out, prompt, mode_label)
+            # Messages sent while it ran and not taken by the agent itself: the next turns, same
+            # agent, same conversation.
+            while out.kind in ("ok", "failed") and (out.res.session or mode_label == "oneshot"):
+                msgs = inbox.take(name)
+                if not msgs:
+                    break
+                prompt = inbox.joined(msgs)
+                job.resume = "history" if mode_label == "oneshot" else out.res.session
+                out = attempt(config, job, cand, out.model, out.effort, name, prompt)
+                if out.cost:
+                    apis.record_spend(cand.provider.name, cand.account, out.cost)
+                record_usage(config, out, name)
+                note_session(name, turns=load_sessions().get(name, {}).get("turns", 0) + 1)
+                append_transcript(name, out, prompt, mode_label)
             return out, tried
     return None, tried
 

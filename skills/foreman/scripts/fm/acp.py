@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 
-from . import approval
+from . import approval, inbox
 from .backends import Result, one_line
 from .store import now
 
@@ -207,8 +207,31 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
         text = ("READ-ONLY TASK: do not create, edit or delete any file.\n\n" if job.mode == "read" else "") + prompt
         say(f"started over ACP: {provider_name} / {model} / approvals: {' > '.join(approval.chain_of(config, job))}")
         prompting.set()
-        result = client.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]},
-                             timeout=job.timeout or None)
+        stop_watch = threading.Event()
+
+        def watch_now():                          # a message sent with --now: cancel the running turn
+            while not stop_watch.wait(1):
+                if inbox.waiting(job.run_name, now_only=True):
+                    say("you sent a message with --now: cancelling the current turn")
+                    try:
+                        client.notify("session/cancel", {"sessionId": sid})
+                    except OSError:
+                        return
+                    stop_watch.wait(5)
+        threading.Thread(target=watch_now, daemon=True).start()
+        try:
+            while True:
+                result = client.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]},
+                                     timeout=job.timeout or None)
+                msgs = inbox.take(job.run_name)
+                if not msgs:
+                    break
+                flush()                           # what came in during that turn: the next turn, same session
+                words.clear()
+                text = inbox.joined(msgs)
+                say("you: " + one_line(text, 300))
+        finally:
+            stop_watch.set()
         flush()
         res.final = "".join(words).strip()
         stop = result.get("stopReason")

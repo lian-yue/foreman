@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 
-from . import approval
+from . import approval, inbox
 from .acp import RUNNING
 from .store import now
 
@@ -97,6 +97,22 @@ def run(config, job, cmd, prompt, run_dir, env, kill_tree):
                 return
             time.sleep(1)
     threading.Thread(target=watchdog, daemon=True).start()
+    turns = {"sent": 1, "done": 0}                 # user messages sent / results received
+
+    def relay():
+        """Messages sent while it runs: into Claude's input (it takes them after the current turn);
+        --now interrupts the turn first."""
+        while proc.poll() is None:
+            for msg in inbox.take(job.run_name):
+                if msg.get("now"):
+                    send({"type": "control_request", "request_id": f"foreman-int-{time.time()}",
+                          "request": {"subtype": "interrupt"}})
+                say("you: " + msg["text"][:300] + (" (now: interrupting)" if msg.get("now") else ""))
+                send({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": msg["text"]}]}})
+                with lock:
+                    turns["sent"] += 1
+            time.sleep(1)
+    threading.Thread(target=relay, daemon=True).start()
     for line in proc.stdout:
         log.write(line)
         log.flush()
@@ -107,10 +123,13 @@ def run(config, job, cmd, prompt, run_dir, env, kill_tree):
         if msg.get("type") == "control_request" and (msg.get("request") or {}).get("subtype") == "can_use_tool":
             threading.Thread(target=answer, args=(msg,), daemon=True).start()
         elif msg.get("type") == "result":
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
+            turns["done"] += 1
+            time.sleep(1.5)                       # a message may be on its way in
+            if turns["done"] >= turns["sent"] and not inbox.waiting(job.run_name):
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
     try:
         proc.wait(timeout=30)
     except subprocess.TimeoutExpired:

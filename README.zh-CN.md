@@ -27,6 +27,7 @@ Grok 和 Cursor 已支持，但默认关闭（`platforms.<名称>.enabled`）。
 - **只读模式**：`--mode read` 用于一切不该改动东西的工作（审计、审查、调研、问答、分析、规划），各平台都真正只读；可以加 `--writes` 指定少数可写的地方（支持通配，如 `'**/.cache/**'` 表示各级目录下的 `.cache`），临时目录始终可写，其他地方的修改一律拒绝。
 - **统一审批链**：所有平台的权限请求走同一条链，审批者按你配的顺序：`rules`（规则）、`auto`（信任平台沙箱）、`allow` / `deny`、`model:<任意模型>`（让某个模型审）、`host`（派活的智能体或你本人，用 `foreman approvals / approve / deny`）。agy、Cursor 走 ACP，Claude Code 走它的 host 审批，Codex 走它的 app-server；Grok 没有可接管的接口，在自己的沙箱里运行。
 - **认得自己**：foreman 所在的平台加上它登录的那个账号就是「自己」，不分桌面版还是 CLI。请求命中自己（在 Claude Code 里说 `opus`、在 Codex 里说 `sol`）就用宿主自己的 subagent；只有同平台的另一个账号（如 `claude work`）或别的平台才通过 foreman 调用 CLI。
+- **运行中插入消息**：任务在跑时 `foreman send <名字>` 把消息交给它：默认在下一个节点（Codex 插进当前这一轮；其他平台在当前这一轮结束后、同一个对话里接着处理），`--now` 打断当前这一轮立刻处理。
 - **实时输出**：任务运行时每一步（执行的命令、智能体说的话、错误）实时打印到 stderr，终端或智能体的命令面板里直接能看到。
 - **账号尽量共用配置**：开关 `share_main_setup` 默认开，额外账号通过链接尽量共用主账号的配置、插件、skills、规则和 MCP 设置；登录凭证和聊天记录始终各自独立。关掉（全局，或 `foreman account share <平台> <名字> off` 单个账号）就是完全独立的目录。
 - **按三个字段找账号**（run、status、usage、pause、resume、clear 都一样，任意一个字段就能命中，也能组合）：平台（带不带 api，如 `agy`、`gemini api`）、账号目录名（默认那个叫 default / main / 默认）、平台账号本身（邮箱、@ 前面的部分、用户名或你起的名字），不限语言和说法地模糊命中：任意一部分（「大概 hi」「abc 那个」「something like dfg」）、拼写相近，或通配 `hi*`、`*abcd*`；对不上任何名字的词自动忽略。厂商词等于它的平台：「gemini c 那个账号」就是 agy 的 c。命中多个就都算。
