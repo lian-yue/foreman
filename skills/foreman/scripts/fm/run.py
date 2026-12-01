@@ -17,7 +17,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
-from . import apis, catalog, errors, models, routing, status, store
+from . import acp, apis, approval, catalog, claude_host, errors, models, routing, status, store
 from .backends import BACKENDS, ProgressLog, Result, one_line
 from .gitdiff import changed_paths, git_snapshot
 from .providers import AUTH_RE
@@ -233,8 +233,18 @@ def run_cli(config, job, cand, model, effort, name, prompt):
             job.effort = effort
         run_dir = new_turn_dir(name)
         (run_dir / "prompt.md").write_text(prompt)
-        build, parse = BACKENDS[p.backend]
-        cmd, stdin_text = build(job, model, run_dir, prompt)
+        job.run_name, job.task_summary = name, prompt
+        # Approvals: over ACP where the platform speaks it; elsewhere its own sandbox governs the run.
+        via_acp = approval.intercepts(config, job) and p.backend in acp.ACP_COMMAND
+        via_host = approval.intercepts(config, job) and p.backend == "claude"
+        if approval.intercepts(config, job) and not via_acp and not via_host:
+            cand.notes.append(f"{p.backend} has no approval interface foreman can answer: it ran under its own "
+                              f"sandbox for mode {job.mode}")
+        if via_acp:
+            build, parse, cmd, stdin_text = None, None, list(acp.ACP_COMMAND[p.backend]), None
+        else:
+            build, parse = BACKENDS[p.backend]
+            cmd, stdin_text = build(job, model, run_dir, prompt)
         cmd[0] = shutil.which(cmd[0]) or cmd[0]     # Windows: npm .cmd shims need the full path
         if not Path(job.cd).is_dir():
             raise RuntimeError(f"folder {job.cd} does not exist")
@@ -245,11 +255,25 @@ def run_cli(config, job, cand, model, effort, name, prompt):
     known = getattr(job, "preset_session", None) or (job.resume if job.resume not in (None, "last") else None)
     note_session(name, provider=p.name, account=cand.account, model=model, effort=effort, mode=job.mode, cd=job.cd,
                  run_dir=str(run_dir), pid=os.getpid(), running=True, session=known)
+    if via_acp:
+        echo = LiveEcho(run_dir, not job.quiet).__enter__()
+        before, start = git_snapshot(job.cd), time.time()
+        res, timed_out, returncode = acp.run(config, job, p.backend, model, prompt, run_dir, scrub_env(job.child_env),
+                                             lambda s: note_session(name, session=s), kill_tree)
+        echo.__exit__()
+        return _outcome(config, cand, model, effort, name, run_dir, res, timed_out, returncode, before, start, known)
     progress = ProgressLog(run_dir, p.backend, lambda s: note_session(name, session=s),
                            f"started {cand.label()} -> {model} / {effort} / {job.mode}")
     progress.start()
     echo = LiveEcho(run_dir, not job.quiet).__enter__()
     before, start, timed_out = git_snapshot(job.cd), time.time(), False
+    if via_host:
+        returncode, timed_out = claude_host.run(config, job, cmd, prompt, run_dir, scrub_env(job.child_env), kill_tree)
+        progress.stop()
+        echo.__exit__()
+        res = Result()
+        parse(run_dir, res)
+        return _outcome(config, cand, model, effort, name, run_dir, res, timed_out, returncode, before, start, known)
     popen_extra = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     with open(run_dir / "stdout.log", "w") as out, open(run_dir / "stderr.log", "w") as err:
         try:
@@ -279,20 +303,26 @@ def run_cli(config, job, cand, model, effort, name, prompt):
         finally:
             for sig, old in handlers.items():
                 signal.signal(sig, old)
-    elapsed = time.time() - start
     progress.stop()
     echo.__exit__()
-    after = git_snapshot(job.cd)
     res = Result()
     parse(run_dir, res)
-    if res.saw_work and not res.session:
-        res.session = known
     if res.incomplete and not timed_out:
         res.errors.append("the agent's output stream ended before its final event")
     if res.plain_output and proc.returncode != 0:
         res.errors.append(res.plain_output[-800:])
-    stderr_text = (run_dir / "stderr.log").read_text(errors="replace")
-    ok = proc.returncode == 0 and not timed_out and not res.errors and bool(res.final)
+    return _outcome(config, cand, model, effort, name, run_dir, res, timed_out, proc.returncode, before, start, known)
+
+
+def _outcome(config, cand, model, effort, name, run_dir, res, timed_out, returncode, before, start, known):
+    """Read a finished turn: success, or which kind of failure (quota, rate, sign-in...)."""
+    p = cand.provider
+    elapsed = time.time() - start
+    after = git_snapshot(_cd_of(name))
+    if res.saw_work and not res.session:
+        res.session = known
+    stderr_text = (run_dir / "stderr.log").read_text(errors="replace") if (run_dir / "stderr.log").exists() else ""
+    ok = returncode == 0 and not timed_out and not res.errors and bool(res.final)
     changed = changed_paths(before, after) if before is not None and after is not None else []
     if res.files and not changed:
         changed = sorted(set(res.files))
@@ -308,6 +338,10 @@ def run_cli(config, job, cand, model, effort, name, prompt):
                                                   if p.kind == "api" and res.tokens else None)
     note_session(name, running=False, session=res.session)
     return Outcome(kind, cand, model, effort, res, run_dir, elapsed, detail, cost, changed, stderr_text)
+
+
+def _cd_of(name):
+    return load_sessions().get(name, {}).get("cd") or os.getcwd()
 
 
 def run_oneshot(config, job, cand, model, effort, name, prompt):

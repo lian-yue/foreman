@@ -5,6 +5,17 @@
   "budget_reserve_usd": 5,
   "rate_limit_wait_max_seconds": 60,
   "default_timeout_seconds": 1800,
+  "conflict": {
+    "on_conflict": "refuse",
+    "isolate": "worktree"
+  },
+  "approval": {
+    "chain": ["auto"],
+    "allow": [],
+    "deny": [],
+    "timeout_seconds": 600,
+    "on_timeout": "deny"
+  },
   "efforts": [
     "medium",
     "high",

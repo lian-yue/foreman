@@ -1,0 +1,199 @@
+"""Agent Client Protocol (ACP) runs: the agent asks before it acts and the approval chain answers.
+
+agy (`agy acp`) and Cursor (`cursor-agent acp`) speak ACP: JSON-RPC 2.0, one message per line on
+stdio. foreman is the client: initialize, open (or load) a session, choose the model and mode,
+send the prompt, follow session/update notifications (text, tool calls, usage) and answer
+session/request_permission through approval.decide. Every message is kept in stdout.log; the
+readable steps go to progress.log like any other run.
+"""
+import json
+import os
+import subprocess
+import threading
+import time
+
+from . import approval
+from .backends import Result, one_line
+from .store import now
+
+ACP_COMMAND = {"agy": ["agy", "acp"], "cursor": ["cursor-agent", "acp"]}
+# ACP tool kinds -> the approval request kinds.
+KINDS = {"execute": "execute", "edit": "edit", "delete": "edit", "move": "edit", "read": "read", "search": "read",
+         "fetch": "fetch", "think": "read"}
+
+
+class Client:
+    def __init__(self, cmd, cwd, env, run_dir, on_request):
+        self.log = open(run_dir / "stdout.log", "w")
+        self.proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=open(run_dir / "stderr.log", "w"), text=True, bufsize=1,
+                                     **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+                                        else {"start_new_session": True}))
+        self.on_request, self.next_id, self.replies = on_request, 0, {}
+        self.cond, self.lock = threading.Condition(), threading.Lock()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _send(self, msg):
+        with self.lock:
+            self.proc.stdin.write(json.dumps(msg) + "\n")
+            self.proc.stdin.flush()
+
+    def _read(self):
+        for line in self.proc.stdout:
+            self.log.write(line)
+            self.log.flush()
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "id" in msg and "method" not in msg:
+                with self.cond:
+                    self.replies[msg["id"]] = msg
+                    self.cond.notify_all()
+            elif "method" in msg:
+                # A request needs an answer (permission, or something we don't offer); a notification doesn't.
+                threading.Thread(target=self._handle, args=(msg,), daemon=True).start() if "id" in msg \
+                    else self.on_request(msg["method"], msg.get("params") or {})
+        with self.cond:
+            self.replies["eof"] = True
+            self.cond.notify_all()
+
+    def _handle(self, msg):
+        try:
+            result = self.on_request(msg["method"], msg.get("params") or {})
+            self._send({"jsonrpc": "2.0", "id": msg["id"], "result": result} if result is not None else
+                       {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "not supported"}})
+        except (OSError, ValueError):
+            pass
+
+    def call(self, method, params, timeout=None):
+        self.next_id += 1
+        rid = self.next_id
+        self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        deadline = time.time() + timeout if timeout else None
+        with self.cond:
+            while rid not in self.replies and "eof" not in self.replies:
+                left = deadline - time.time() if deadline else None
+                if left is not None and left <= 0:
+                    raise TimeoutError(method)
+                self.cond.wait(left if left is not None else 5)
+        reply = self.replies.get(rid)
+        if reply is None:
+            raise RuntimeError(f"the agent exited during {method}")
+        if "error" in reply:
+            raise RuntimeError(f"{method}: {reply['error'].get('message')}")
+        return reply.get("result") or {}
+
+    def notify(self, method, params):
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
+
+
+def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kill_tree):
+    """One turn over ACP. Returns (Result, timed_out, returncode)."""
+    res = Result()
+    progress = open(run_dir / "progress.log", "a")
+    words = []                                    # the answer: text since the last tool call
+
+    def say(line):
+        progress.write(f"[{now():%H:%M:%S}] {line}\n")
+        progress.flush()
+
+    def flush():
+        if "".join(words).strip():
+            say("say: " + one_line("".join(words), 400))
+
+    def on_request(method, params):
+        if method == "session/update":
+            u = params.get("update") or {}
+            kind = u.get("sessionUpdate")
+            if kind == "agent_message_chunk":
+                words.append(((u.get("content") or {}).get("text")) or "")
+                res.saw_work = True
+            elif kind == "tool_call":
+                flush()
+                words.clear()
+                title = u.get("title") or u.get("name") or "tool"
+                res.commands.append((one_line(title, 200), None))
+                say("run: " + one_line(title, 200))
+                res.saw_work = True
+            return None
+        if method == "session/request_permission":
+            tc = params.get("toolCall") or {}
+            raw = tc.get("rawInput") or tc.get("args") or {}
+            req = approval.Request(
+                kind=KINDS.get(tc.get("kind"), "other"), title=tc.get("title") or tc.get("name") or "",
+                command=raw.get("CommandLine") or raw.get("command") or (tc.get("title") if tc.get("kind") == "execute" else ""),
+                paths=[loc.get("path") for loc in tc.get("locations") or [] if loc.get("path")]
+                or [v for k, v in raw.items() if k.lower() in ("path", "file_path", "targetfile", "absolutepath") and isinstance(v, str)],
+                raw=tc)
+            ok, _, _ = approval.decide(config, job, req, job.run_name, say)
+            options = params.get("options") or []
+            want = ("allow_once", "allow_always") if ok else ("reject_once", "reject_always")
+            pick = next((o for o in options if o.get("kind") in want), None)
+            if pick is None:
+                return {"outcome": {"outcome": "cancelled"}}
+            return {"outcome": {"outcome": "selected", "optionId": pick["optionId"]}}
+        return None                               # fs/terminal requests: we offer neither
+
+    client = Client(ACP_COMMAND[provider_name], job.cd, env, run_dir, on_request)
+    timed_out = False
+    try:
+        client.call("initialize", {"protocolVersion": 1, "clientCapabilities": {
+            "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}}, timeout=120)
+        if job.resume and job.resume != "last":
+            client.call("session/load", {"sessionId": job.resume, "cwd": job.cd, "mcpServers": []}, timeout=120)
+            sid = job.resume
+        else:
+            sid = client.call("session/new", {"cwd": job.cd, "mcpServers": [],
+                                              **({"additionalDirectories": job.add_dir} if job.add_dir else {})},
+                              timeout=120)["sessionId"]
+        res.session = sid
+        on_session(sid)
+        try:
+            client.call("session/set_model", {"sessionId": sid, "modelId": model}, timeout=60)
+        except (RuntimeError, TimeoutError) as e:
+            say(f"note: could not choose {model} ({one_line(e, 120)}); the agent's default model runs")
+        if job.mode == "read" and provider_name == "cursor":
+            try:
+                client.call("session/set_mode", {"sessionId": sid, "modeId": "ask"}, timeout=60)
+            except (RuntimeError, TimeoutError):
+                pass
+        text = ("READ-ONLY TASK: do not create, edit or delete any file.\n\n" if job.mode == "read" else "") + prompt
+        say(f"started over ACP: {provider_name} / {model} / approvals: {' > '.join(approval.chain_of(config, job))}")
+        result = client.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]},
+                             timeout=job.timeout or None)
+        flush()
+        res.final = "".join(words).strip()
+        stop = result.get("stopReason")
+        if stop not in ("end_turn", None):
+            res.errors.append(f"stopReason: {stop}")
+        u = result.get("usage") or {}
+        if u:
+            cached = u.get("cachedReadTokens", 0) or 0
+            res.tokens = {"input": (u.get("inputTokens", 0) or 0) + cached, "cached_input": cached,
+                          "output": (u.get("outputTokens", 0) or 0) + (u.get("thoughtTokens", 0) or 0)}
+            res.usage = f"in {u.get('inputTokens', 0):,} (cache read {cached:,}), out {u.get('outputTokens', 0):,}, thinking {u.get('thoughtTokens', 0):,}"
+        say(f"done ({stop})")
+    except TimeoutError:
+        timed_out = True
+        try:
+            client.notify("session/cancel", {"sessionId": res.session})
+        except OSError:
+            pass
+        flush()
+        res.final = "".join(words).strip()
+    except RuntimeError as e:
+        res.errors.append(one_line(e, 500))
+    finally:
+        try:
+            client.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            client.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            kill_tree(client.proc)
+        progress.close()
+        client.log.close()
+    return res, timed_out, client.proc.returncode or 0

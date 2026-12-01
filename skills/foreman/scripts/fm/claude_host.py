@@ -1,0 +1,106 @@
+"""Claude Code runs whose permission prompts the approval chain answers.
+
+Claude Code in print mode with `--permission-prompts host --permission-prompt-tool stdio` and
+stream-json in both directions: foreman sends an initialize control request and the prompt, the CLI
+asks `can_use_tool` for anything its permission mode would prompt for, and foreman answers allow
+or deny from approval.decide. Output is the usual stream-json, kept in stdout.log and parsed by the
+claude backend like any other run.
+"""
+import json
+import os
+import subprocess
+import threading
+import time
+
+from . import approval
+from .store import now
+
+TOOL_KINDS = {"Bash": "execute", "BashOutput": "read", "KillShell": "execute", "Edit": "edit", "MultiEdit": "edit",
+              "Write": "edit", "NotebookEdit": "edit", "Read": "read", "Glob": "read", "Grep": "read", "LS": "read",
+              "WebFetch": "fetch", "WebSearch": "fetch", "TodoWrite": "read", "Task": "other"}
+# Flags of the plain run that decide permissions by themselves: the host decides instead.
+PERMISSION_FLAGS = {"--permission-mode": 1, "--settings": 1, "--allowedTools": 1, "--dangerously-skip-permissions": 0}
+
+
+def host_command(cmd):
+    out, skip = [], 0
+    for i, arg in enumerate(cmd):
+        if skip:
+            skip -= 1
+            continue
+        if arg in PERMISSION_FLAGS:
+            skip = PERMISSION_FLAGS[arg]
+            continue
+        out.append(arg)
+    return out + ["--input-format", "stream-json", "--permission-prompts", "host", "--permission-prompt-tool", "stdio"]
+
+
+def run(config, job, cmd, prompt, run_dir, env, kill_tree):
+    """Run one turn; returns (returncode, timed_out). stdout.log receives the CLI's stream."""
+    log = open(run_dir / "stdout.log", "w")
+    progress = open(run_dir / "progress.log", "a")
+    proc = subprocess.Popen(host_command(cmd), cwd=job.cd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=open(run_dir / "stderr.log", "w"), text=True, bufsize=1,
+                            **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+                               else {"start_new_session": True}))
+    lock = threading.Lock()
+
+    def send(obj):
+        with lock:
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+
+    def say(line):
+        progress.write(f"[{now():%H:%M:%S}] {line}\n")
+        progress.flush()
+
+    def answer(msg):
+        req = msg.get("request") or {}
+        name, inp = req.get("tool_name") or "", req.get("input") or {}
+        r = approval.Request(kind=TOOL_KINDS.get(name, "other"), title=f"{name} {req.get('description') or ''}".strip(),
+                             command=inp.get("command") or "",
+                             paths=[v for k, v in inp.items() if k in ("file_path", "notebook_path", "path") and isinstance(v, str)],
+                             raw=req)
+        ok, _, why = approval.decide(config, job, r, job.run_name, say)
+        verdict = {"behavior": "allow", "updatedInput": inp} if ok else {"behavior": "deny", "message": f"denied: {why}"}
+        try:
+            send({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"],
+                                                           "response": verdict}})
+        except (OSError, ValueError):
+            pass
+
+    send({"type": "control_request", "request_id": "foreman-init", "request": {"subtype": "initialize", "hooks": None}})
+    send({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}})
+    deadline = time.time() + job.timeout if job.timeout else None
+    timed_out = False
+
+    def watchdog():
+        nonlocal timed_out
+        while proc.poll() is None:
+            if deadline and time.time() > deadline:
+                timed_out = True
+                kill_tree(proc)
+                return
+            time.sleep(1)
+    threading.Thread(target=watchdog, daemon=True).start()
+    for line in proc.stdout:
+        log.write(line)
+        log.flush()
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if msg.get("type") == "control_request" and (msg.get("request") or {}).get("subtype") == "can_use_tool":
+            threading.Thread(target=answer, args=(msg,), daemon=True).start()
+        elif msg.get("type") == "result":
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        kill_tree(proc)
+    log.close()
+    progress.close()
+    return proc.returncode or 0, timed_out
