@@ -291,7 +291,8 @@ def cmd_resolve(args):
         family = spec["family"] or p.settings.get("default_model")
         try:
             spec["model"], spec["runs_at_effort"] = catalog.pick(config, p, family, spec["version"],
-                                                                 spec["effort"] or "high", spec["fast"])
+                                                                 spec["effort"] or "high", spec["fast"],
+                                                                 account=(spec["accounts"] or [None])[0])
         except (LookupError, RuntimeError) as e:
             spec["model_error"] = str(e)[:300]
         spec["accounts_in_order"] = spec["accounts"] or [n for n, _ in accounts.accounts(config, p)]
@@ -422,7 +423,8 @@ def cmd_models(args):
         if args.provider and p.name != args.provider:
             continue
         try:
-            ids = catalog.catalog(config, p, fresh=args.refresh)
+            ids = catalog.catalog(config, p, args.account, fresh=args.refresh) if args.account else \
+                catalog.catalog(config, p, fresh=args.refresh)
         except (RuntimeError, OSError, ValueError) as e:
             print(f"{p.name}: unavailable ({str(e)[:120]})")
             continue
@@ -435,8 +437,114 @@ def cmd_models(args):
 
 
 def cmd_refresh(args):
-    status.drop(f"catalog|{args.provider}" if args.provider else "")
-    print("status cache cleared: " + (args.provider or "everything") + " will be checked again on next use")
+    """Forget cached status: everything, or the model lists (and quota) of the accounts named."""
+    if not args.who:
+        status.drop()
+        print("status cache cleared: model lists, quota and sign-in are checked again on next use "
+              "(cooldowns are kept, due for a re-check)")
+        return
+    config, providers = setup()
+    hits = req_mod.select(" ".join(args.who), config, providers)
+    for p, a in hits:
+        for prefix in (f"catalog|{p}/{a}", f"quota|{p}/{a}", f"login|{p}/{a}"):
+            status.drop(prefix)
+    print("refreshed: " + (", ".join(f"{p}/{accounts.shown(a)}" for p, a in hits) or "nothing matched"))
+
+
+ORDER_SPLIT = r"\s*(?:>|,|，|;|；|然后|再用|再|接着|其次|之后|(?<![a-z])then(?![a-z]))\s*"
+SAME_SPLIT = r"\s*(?:=|\||或者|或|和|与|(?<![a-z])(?:and|or)(?![a-z]))\s*"
+
+
+def tier_entries(text, tier, config, providers):
+    """Plain requests -> tier entries. Order separators (",", ">", "然后") make lower priorities;
+    "=" / "|" / "或" between requests keep the same priority (they share the work)."""
+    out, prio = [], 0
+    for group in [g for g in re.split(ORDER_SPLIT, text) if g.strip()]:
+        prio += 1
+        for item in [i for i in re.split(SAME_SPLIT, group) if i.strip()]:
+            spec = req_mod.parse(item, config, providers)
+            if not spec.get("provider"):
+                die(f"'{item}' names no platform, API or model foreman knows (see `foreman models`)")
+            p = providers[spec["provider"]]
+            entry = {"use": p.name, "model": spec.get("family") or p.settings.get("default_model"),
+                     "effort": spec.get("effort") or (config.get("tier_default_effort") or {}).get(tier, "high"),
+                     "priority": prio}
+            if spec.get("accounts"):
+                entry["accounts"] = spec["accounts"]
+            if spec.get("self"):
+                print(f"note: '{item}' is the host itself; routing skips the host's own account", file=sys.stderr)
+            out.append(entry)
+    return out
+
+
+def cmd_tier(args):
+    """Show / set / add to / reset the routing of a difficulty tier, from plain requests."""
+    config, providers = setup()
+    tier = routing.TIER_WORDS.get((args.tier or "").lower()) if args.tier else None
+    if args.action == "reset":
+        if args.tier and not tier:
+            die(f"unknown tier '{args.tier}' (low / medium / high / ultra)")
+        def drop(c):
+            if tier:
+                (c.get("tiers") or {}).pop(tier, None)
+            else:
+                c.pop("tiers", None)
+        store.update_config(drop, _scope(args))
+        print(f"{tier or 'all tiers'}: your {_scope(args)} routing removed (the layer below applies)")
+        return cmd_tiers(args)
+    if args.action == "show":
+        return cmd_tiers(args)
+    if not tier:
+        die("which tier: low / medium / high / ultra (低 / 中 / 高 / 超难)")
+    entries = tier_entries(" ".join(args.rest), tier, config, providers)
+    if not entries:
+        die("give what to use, e.g. `foreman tier set ultra \"astra 超高, agy neon 超高\"`")
+    if args.action == "add":
+        start = max([e.get("priority", 1) for e in config["tiers"].get(tier, [])] or [0])
+        entries = config["tiers"].get(tier, []) + [dict(e, priority=e["priority"] + start) for e in entries]
+    store.update_config(lambda c: c.setdefault("tiers", {}).__setitem__(tier, entries), _scope(args))
+    cmd_tiers(args)
+
+
+APPROVER_WORDS = ((r"^(auto|自动|自动审批)$", "auto"), (r"^(rules?|规则)$", "rules"),
+                  (r"^(host|me|you|我|你|我审|你审|人工|手动|人审)$", "host"),
+                  (r"^(allow|允许|批准|放行|全部允许)$", "allow"), (r"^(deny|拒绝|禁止|全部拒绝)$", "deny"))
+SELF_RE = re.compile(r"^(?:自己的?|你自己的?|own|self|my own|your own)\s*(?:subagent|子代理)?\s*(.*)$", re.I)
+
+
+def approval_chain(text):
+    """Plain words -> an approval chain: "auto, 然后自己的 opus" -> ["auto", "self:opus"]."""
+    chain = []
+    for part in [p.strip() for p in re.split(ORDER_SPLIT, text) if p.strip()]:
+        part = re.sub(r"^(用|让|交给|给|by|with)\s*", "", part).strip()
+        part = re.sub(r"\s*(审|审批|来审|审核|review)$", "", part).strip()
+        hit = next((name for rx, name in APPROVER_WORDS if re.match(rx, part, re.I)), None)
+        if hit:
+            chain.append(hit)
+            continue
+        m = SELF_RE.match(part)
+        if m:
+            chain.append(f"self:{m.group(1).strip()}" if m.group(1).strip() else "self")
+            continue
+        chain.append(f"model:{part}")
+    return chain
+
+
+def cmd_approval(args):
+    """Show / set / reset the approval chain, from plain words."""
+    if args.action == "reset":
+        store.update_config(lambda c: c.pop("approval", None), _scope(args))
+        print(f"approval: your {_scope(args)} settings removed; now " + " > ".join(store.load_config()["approval"]["chain"]))
+        return
+    if args.action == "set":
+        chain = approval_chain(" ".join(args.rest))
+        if not chain:
+            die("give the approvers in order, e.g. `foreman approval set \"auto, 自己的 opus\"`")
+        store.update_config(lambda c: c.setdefault("approval", {}).__setitem__("chain", chain), _scope(args))
+    a = store.load_config().get("approval") or {}
+    print("approval chain: " + " > ".join(a.get("chain") or ["auto"]))
+    print("allow rules: " + (", ".join(a.get("allow") or []) or "-") + " · deny rules: " + (", ".join(a.get("deny") or []) or "-")
+          + f" · unanswered after {a.get('timeout_seconds', 600)}s: {a.get('on_timeout', 'deny')}")
 
 
 def cmd_tiers(args):
@@ -516,13 +624,18 @@ def _config_get(obj, path):
     return obj
 
 
+def _scope(args):
+    return "project" if getattr(args, "project", False) else "global"
+
+
 def cmd_config(args):
-    """Settings: the effective value (your config.json over defaults.json), where it comes from,
-    and setting / unsetting your own value."""
+    """Every setting: list (value and which layer it comes from), get, set, unset, paths.
+    Writes go to the global config, or with --project to the project's .foreman/config.json."""
     if args.paths:
-        print(f"config (yours):   {store.CONFIG_FILE}\ndefaults:         {store.DEFAULTS_FILE}\n"
-              f"data (keys, balances, sessions, runs, account homes): {store.DATA_DIR}\n"
-              f"status cache:     {store.CACHE_FILE}")
+        for name, path, _ in store.layers():
+            print(f"{name:<8} {path or '(none here; --project creates ' + str(store.project_target()) + ')'}")
+        print(f"data     {store.DATA_DIR}  (keys, balances, sessions, runs, account homes)\n"
+              f"cache    {store.CACHE_FILE}")
         return
     if args.unset:
         def drop(c):
@@ -531,8 +644,8 @@ def cmd_config(args):
             for part in parts[:-1]:
                 obj = obj.get(part, {})
             obj.pop(parts[-1], None)
-        store.update_config(drop)
-        print(f"{args.unset}: back to the default")
+        store.update_config(drop, _scope(args))
+        print(f"{args.unset}: your {_scope(args)} value removed (the layer below applies)")
         return
     if args.key and args.value is not None:
         try:
@@ -545,33 +658,45 @@ def cmd_config(args):
             for part in parts[:-1]:
                 obj = obj.setdefault(part, {})
             obj[parts[-1]] = value
-        store.update_config(put)
-        print(f"{args.key} = {json.dumps(value, ensure_ascii=False)}  (in {store.CONFIG_FILE})")
+        store.update_config(put, _scope(args))
+        print(f"{args.key} = {json.dumps(value, ensure_ascii=False)}  ({_scope(args)})")
         return
     config = store.load_config()
-    mine = store.read_json(store.CONFIG_FILE, {})
-    try:
-        value = _config_get(config, args.key or "")
-    except KeyError:
-        die(f"no setting '{args.key}' (see `foreman config`)")
-    try:
-        _config_get(mine, args.key or "")
-        source = "yours" if args.key else "yours over defaults"
-    except KeyError:
-        source = "default"
-    if not args.key:
-        print(f"# effective settings ({store.CONFIG_FILE} over {store.DEFAULTS_FILE})")
-        print("# your own values: " + (", ".join(_flat_keys(mine)) or "none"))
-    else:
-        print(f"# {args.key}: {source}")
-    print(json.dumps(value, indent=1, ensure_ascii=False))
+    lays = store.layers()
+    def source(path):
+        src = "default"
+        for name, _, data in lays:
+            try:
+                _config_get(data, path)
+                src = name
+            except KeyError:
+                pass
+        return src
+    if args.key and args.key != "list":
+        try:
+            value = _config_get(config, args.key)
+        except KeyError:
+            die(f"no setting '{args.key}' (foreman config list)")
+        print(f"# {args.key}: from {source(args.key)}")
+        print(json.dumps(value, indent=1, ensure_ascii=False))
+        return
+    # list: every leaf (lists shown whole) with its layer
+    for key in _flat_keys(config):
+        value = _config_get(config, key)
+        text = json.dumps(value, ensure_ascii=False)
+        print(f"{key:<46} {text if len(text) <= 90 else text[:87] + '...'}   [{source(key)}]")
 
 
 def _flat_keys(obj, prefix=""):
+    """Dotted paths of the leaves; a dict whose keys hold dots (folder names like ".gemini") is
+    shown whole at its path."""
     out = []
     for k, v in obj.items():
         path = f"{prefix}{k}"
-        out += _flat_keys(v, path + ".") if isinstance(v, dict) and v else [path]
+        if isinstance(v, dict) and v and not any("." in str(x) for x in v):
+            out += _flat_keys(v, path + ".")
+        else:
+            out.append(path)
     return out
 
 
@@ -605,7 +730,7 @@ def cmd_account(args):
         print(f"{p.name} accounts now tried in this order: " + " > ".join(final))
         return
     name = args.rest[0] if args.rest else None
-    if not name or not ACCOUNT_RE.fullmatch(name):
+    if not name or (not ACCOUNT_RE.fullmatch(name) and args.action != "remove"):
         die("give an account name: lowercase letters, digits, - and _ (e.g. b, work)")
     if args.action == "add":
         if name in names:
@@ -618,8 +743,13 @@ def cmd_account(args):
             print(f"added {p.name} account {name}; sign it in from a terminal: foreman account login {p.name} {name}")
         return
     if args.action == "remove":
-        if name == MAIN or name not in names:
-            die(f"no removable {p.name} account {name}")
+        if name not in names:
+            hits = accounts.match(config, p, args.rest)
+            if len(hits) != 1:
+                die(f"'{' '.join(args.rest)}' matches {', '.join(hits) or 'no'} {p.name} account(s): name exactly one")
+            name = hits[0]
+        if name == MAIN:
+            die(f"the default {p.name} account is the platform's own sign-in; it can't be removed (pause it instead)")
         store.update_config(lambda c: c.get("accounts", {}).get(p.name, {}).pop(name, None))
         if p.kind == "api":
             apis.remove_key(p.name, name)
@@ -887,10 +1017,11 @@ def main():
     st.set_defaults(fn=cmd_status)
     m = sub.add_parser("models", help="model lists: own models and third-party models per platform")
     m.add_argument("provider", nargs="?")
+    m.add_argument("account", nargs="?", help="that account's own list (accounts can differ)")
     m.add_argument("--refresh", action="store_true")
     m.set_defaults(fn=cmd_models)
-    rf = sub.add_parser("refresh", help="forget the status cache (all, or one provider's model list)")
-    rf.add_argument("provider", nargs="?")
+    rf = sub.add_parser("refresh", help="forget cached model lists / quota / sign-in (all, or the accounts named)")
+    rf.add_argument("who", nargs="*")
     rf.set_defaults(fn=cmd_refresh)
     us = sub.add_parser("usage", help="tokens and cost: any window, grouped and bucketed as you like")
     us.add_argument("who", nargs="*", help="platform / account folder / account name or email, any of them, fuzzy")
@@ -901,12 +1032,24 @@ def main():
     us.add_argument("--bucket", choices=["hour", "day", "week"], help="split into time buckets")
     us.add_argument("--json", action="store_true")
     us.set_defaults(fn=cmd_usage)
-    cf = sub.add_parser("config", help="show settings (all, or one dotted key), set or unset your own value")
-    cf.add_argument("key", nargs="?", help="dotted path, e.g. cache_ttl_minutes, tiers.medium, accounts.agy")
+    cf = sub.add_parser("config", help="list every setting with its layer; get / set / unset one (global or --project)")
+    cf.add_argument("key", nargs="?", help="'list' (default), or a dotted path: cache_ttl_minutes, tiers.medium, approval.chain")
     cf.add_argument("value", nargs="?", help="new value (JSON, or a bare string)")
-    cf.add_argument("--unset", metavar="KEY", help="drop your own value: back to the default")
-    cf.add_argument("--paths", action="store_true", help="where config, data and cache live")
+    cf.add_argument("--unset", metavar="KEY", help="remove your value at that layer: the layer below applies")
+    cf.add_argument("--project", action="store_true", help="the project's .foreman/config.json instead of the global config")
+    cf.add_argument("--paths", action="store_true", help="where each layer, data and cache live")
     cf.set_defaults(fn=cmd_config)
+    tr = sub.add_parser("tier", help="show | set | add | reset a tier's routing from plain requests")
+    tr.add_argument("action", choices=["show", "set", "add", "reset"])
+    tr.add_argument("tier", nargs="?", help="low / medium / high / ultra (低 / 中 / 高 / 超难)")
+    tr.add_argument("rest", nargs="*", help='what to use in order: "astra 超高, agy neon 超高 = agy c carbon"')
+    tr.add_argument("--project", action="store_true", help="this project's routing (.foreman/config.json)")
+    tr.set_defaults(fn=cmd_tier)
+    apv = sub.add_parser("approval", help="show | set | reset the approval chain from plain words")
+    apv.add_argument("action", choices=["show", "set", "reset"])
+    apv.add_argument("rest", nargs="*", help='approvers in order: "auto, 自己的 opus", "rules, sol, host"')
+    apv.add_argument("--project", action="store_true", help="this project's approvals (.foreman/config.json)")
+    apv.set_defaults(fn=cmd_approval)
     t = sub.add_parser("tiers", help="the routing table per tier")
     t.set_defaults(fn=cmd_tiers)
 
@@ -940,10 +1083,18 @@ def main():
 
     args, extra = ap.parse_known_args()
     if extra:
-        if hasattr(args, "prompt") and not any(x.startswith("-") and x != "-" for x in extra):
-            args.prompt = (args.prompt or []) + extra
+        # Words after a flag ("approval set --project rules, host"): they belong to the free text.
+        field = next((f for f in ("prompt", "rest", "who", "targets", "text") if hasattr(args, f)), None)
+        if field and not any(x.startswith("-") and x != "-" for x in extra):
+            setattr(args, field, (getattr(args, field) or []) + extra)
         else:
             ap.error(f"unrecognized arguments: {' '.join(extra)}")
+    if getattr(args, "cd", None):                   # project settings of the folder the run works in
+        store.START[0] = Path(args.cd).expanduser()
+    elif args.cmd == "send":
+        rec = runner.load_sessions().get(args.name) or {}
+        if rec.get("cd"):
+            store.START[0] = Path(rec["cd"])
     args.fn(args)
 
 

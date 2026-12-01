@@ -43,6 +43,15 @@ def get(key, include_stale=False):
     return entry["value"] if fresh else None
 
 
+def entries(prefix):
+    """[(key, (value, fresh?))] of every entry whose key starts with prefix."""
+    out = []
+    for key, entry in _load().items():
+        if key.startswith(prefix):
+            out.append((key, (entry["value"], store.parse_time(entry["expires"]) > store.now())))
+    return out
+
+
 def put(key, value, config, resets=()):
     entry = {"value": value, "checked": store.stamp(store.now()), "expires": store.stamp(expiry(config, resets))}
     store.update_json(store.CACHE_FILE, lambda c: c.__setitem__(key, entry))

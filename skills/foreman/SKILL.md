@@ -73,6 +73,22 @@ What an agent may do is decided by one approval chain for every platform (config
 - `host`: you decide. The request shows in the run's live output and in `foreman approvals`; review it yourself or with your own subagent, then `foreman approve <name> <id|all> [--always]` or `foreman deny <name> <id|all> [reason]`. The user can answer the same way. Unanswered after `approval.timeout_seconds` → `on_timeout` (deny).
 Example: `--approve rules,model:sol,host`. The default chain `auto` intercepts nothing (each platform's own sandbox, as before). agy and Cursor are asked over ACP, Claude Code over its host permission prompts, Codex over its app-server; Grok has no interface foreman can answer, so it runs under its own sandbox and the report says so. When an agent says it needs something outside its permissions, it asks through this chain; decide it there rather than widening the run.
 
+## Settings: change them by conversation, never by editing this skill
+
+Everything foreman does is configured, not written here: routing, accounts, approvals, sharing, conflicts, timeouts, cache TTL, prices. Settings are layered: defaults.json < global (`~/.config/foreman/config.json`) < project (`.foreman/config.json` in the repository or folder the run works in) < a run's flags. Add `--project` to any setting command when the user means "here / in this project / for this repo"; otherwise it is global. "Restore default" removes the user's value at that layer.
+
+| The user says | Run |
+|---|---|
+| "列出配置 / 现在怎么配置的" | `foreman config list` (each value and its layer), `foreman config <key>` for one |
+| "超难用 astra 超高，然后 agy neon 超高" | `foreman tier set ultra "astra 超高, agy neon 超高"` (`,` / `然后` = next priority, `=` / `或` = same priority: shared per task) |
+| "中等再加上 cursor opus" / "级别恢复默认" | `foreman tier add medium "cursor opus"` / `foreman tier reset [tier]` |
+| "审批用 auto，然后自己的 opus" / "审批用自己的 sonnet" | `foreman approval set "auto, 自己的 opus"` / `foreman approval set "自己的 sonnet"` |
+| "审批恢复默认" | `foreman approval reset` |
+| "删除 agy d 账户" / "优先用 c" / "c 和 d 均衡" | `foreman account remove agy d` / `foreman account order agy c,main` / `foreman account priority agy c 2` + `... d 2` |
+| "暂时不用 X" / "X 额度有了" | `foreman pause X` / `foreman clear X` |
+| "清理模型缓存 / 刷新 agy c 的模型" | `foreman refresh` / `foreman refresh agy c` (model lists are per account, cached 1 h; a family without a version is always that account's newest) |
+| any other setting ("缓存改成 30 分钟", "冲突时排队", "默认超时 1 小时") | `foreman config <dotted.key> <value>` (find the key with `foreman config list`), `foreman config --unset <key>` to restore |
+
 ## Keep tasks small
 
 One clear goal per run, scoped to named files or a folder. Split big jobs into several runs, which also spreads them across agents. Don't send one task to several agents unless the user wants a comparison.

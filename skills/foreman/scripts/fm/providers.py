@@ -173,7 +173,6 @@ def _jwt_email(token):
 class Provider:
     """A CLI platform. Subclasses fill in what differs."""
     kind = "cli"
-    APP_WORDS = ()              # names of its app-data folders (Application Support, ~/.config...) kept apart
     free_probe = False          # quota() asks the service live without spending tokens (re-checks cooldowns)
     name = vendor = binary = backend = ""
     aliases = ()
@@ -190,18 +189,31 @@ class Provider:
         rec = self.config.get("accounts", {}).get(self.name, {}).get(account, {}) or {}
         return bool(rec.get("share", self.config.get("share_main_setup", True)))
 
-    def mirror(self, account, real, dest, shared):
-        """The account's config folder: links to the main one's `shared` entries when it shares,
-        else a folder of its own with nothing linked."""
-        share_tree(real, dest, shared if self.shares(account) else ())
+    def share_spec(self, account):
+        """config platforms.<p>.share ({folder: [glob]}; "." = the config folder itself) as the
+        nested whitelist share_tree takes; nothing when the account doesn't share."""
+        tree = {}
+        for rel, pats in (self.settings.get("share") or {}).items():
+            node = tree
+            parts = [] if rel in (".", "") else rel.split("/")
+            for part in parts:
+                node = node.setdefault("sub", {}).setdefault(part, {})
+            node["pats"] = list(pats) if self.shares(account) else []
+        def build(node):
+            return (tuple(node.get("pats", ())), {k: build(v) for k, v in node.get("sub", {}).items()} or None)
+        return build(tree)
 
-    def own_home(self, account, nested):
-        """A HOME of the account's own for a platform with no config-dir variable; `nested`
-        says how its platform folders mirror the main ones (all private when not sharing)."""
-        if not self.shares(account):
-            off = lambda spec: ((), {k: off(v) for k, v in (spec[1] or {}).items()} or None)
-            nested = {name: off(spec) for name, spec in nested.items()}
-        isolated_home(self.account_dir(account), nested, self.APP_WORDS)
+    def mirror(self, account, real, dest):
+        """The account's config folder: links to the main one's shared entries (config "share")."""
+        shared, nested = self.share_spec(account)
+        share_tree(real, dest, shared, nested)
+
+    def own_home(self, account):
+        """A HOME of the account's own for a platform with no config-dir variable: its platform
+        folders mirror the main ones by the config "share" whitelist; its app-data folders
+        (config "app_data_names") are kept apart."""
+        _, nested = self.share_spec(account)
+        isolated_home(self.account_dir(account), nested or {}, tuple(self.settings.get("app_data_names") or ()))
 
     def account_dir(self, account):
         """The folder an extra account signs in to: its configured "home", else one under the
@@ -252,15 +264,11 @@ class Provider:
 class Codex(Provider):
     name, vendor, binary, backend, aliases = "codex", "openai", "codex", "codex", ("codex",)
 
-    # Shared with the main setup: settings and extensions only. Everything else is the account's
-    # own: sign-in, sessions and their indexes, memories, history, logs, ids, caches, app state.
-    SHARED = ("config.toml", "AGENTS.md", "skills", "plugins", "rules", "prompts", "models_cache.json")
-
     def env(self, account):
         d = self.account_dir(account)
         if d is None:
             return None
-        self.mirror(account, self._home(MAIN), d, self.SHARED)
+        self.mirror(account, self._home(MAIN), d)
         return dict(os.environ, CODEX_HOME=str(d))
 
     def _home(self, account):
@@ -312,14 +320,11 @@ class Codex(Provider):
 class Claude(Provider):
     name, vendor, binary, backend, aliases = "claude", "anthropic", "claude", "claude", ("claude", "claude-code")
 
-    SHARED = ("CLAUDE.md", "settings.json", "skills", "plugins", "agents", "commands", "hooks", "output-styles",
-              "keybindings.json")
-
     def env(self, account):
         d = self.account_dir(account)
         if d is None:
             return None
-        self.mirror(account, Path(os.environ.get("CLAUDE_CONFIG_DIR") or REAL_HOME / ".claude"), d, self.SHARED)
+        self.mirror(account, Path(os.environ.get("CLAUDE_CONFIG_DIR") or REAL_HOME / ".claude"), d)
         return dict(os.environ, CLAUDE_CONFIG_DIR=str(d))
 
     def login_command(self, account):
@@ -346,14 +351,12 @@ class Claude(Provider):
 
 class Grok(Provider):
     name, vendor, binary, backend, aliases = "grok", "xai", "grok", "grok", ("grok",)
-    SHARED = ("config.toml", "AGENTS.md", "skills", "hooks", "installed-plugins", "trusted_folders.toml",
-              "sandbox.toml", "models_cache.json", "docs")
 
     def env(self, account):
         d = self.account_dir(account)
         if d is None:
             return None
-        self.mirror(account, Path(os.environ.get("GROK_HOME") or REAL_HOME / ".grok"), d, self.SHARED)
+        self.mirror(account, Path(os.environ.get("GROK_HOME") or REAL_HOME / ".grok"), d)
         return dict(os.environ, GROK_HOME=str(d), GROK_LEADER_SOCKET=str(d / "leader.sock"))
 
     def identity(self, account):
@@ -373,13 +376,12 @@ class Grok(Provider):
 
 class Cursor(Provider):
     name, vendor, binary, backend, aliases = "cursor", "cursor", "cursor-agent", "cursor", ("cursor", "cursor-agent")
-    APP_WORDS = ("cursor",)
 
     def env(self, account):
         d = self.account_dir(account)
         if d is None:
             return None
-        self.own_home(account, {".cursor": (("mcp.json", "skills-cursor", "plugins", "rules", "commands", "agents"), None)})
+        self.own_home(account)
         # Cursor's keychain items have fixed names; the file store keeps each account's own.
         return dict(home_env(d), AGENT_CLI_CREDENTIAL_STORE="file")
 
@@ -408,20 +410,13 @@ class Cursor(Provider):
 
 class Agy(Provider):
     name, vendor, binary, backend, aliases = "agy", "google", "agy", "agy", ("agy", "antigravity", "gemini-cli")
-    APP_WORDS = ("antigravity", "gemini")
     free_probe = True
-    # ~/.gemini: settings, MCP servers, skills and plugins only; other sign-ins kept there, agy's
-    # token, conversations, project ids and installation ids stay the account's own.
-    GEMINI_SHARED = ("settings.json", "trustedFolders.json", "GEMINI.md", "skills", "extensions")
-    CONFIG_SHARED = ("mcp_config.json", "plugins")
-    CLI_SHARED = ("settings.json", "skills", "plugins")
 
     def env(self, account):
         d = self.account_dir(account)
         if d is None:
             return None
-        self.own_home(account, {".gemini": (self.GEMINI_SHARED, {"antigravity-cli": (self.CLI_SHARED, None),
-                                                               "config": (self.CONFIG_SHARED, None)})})
+        self.own_home(account)
         return home_env(d)
 
     def login_command(self, account):

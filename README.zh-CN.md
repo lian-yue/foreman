@@ -24,6 +24,8 @@ foreman 让编码智能体像派活给自己的 subagent 一样，把任务交�
 - **按三个字段找账号**（run、status、usage、pause、resume、clear 都一样，任意一个字段就能命中，也能组合）：平台（带不带 api，如 `agy`、`gemini api`）、账号目录名（默认那个叫 default / main / 默认）、平台账号本身（邮箱、@ 前面的部分、用户名或你起的名字），不限语言和说法地模糊命中：任意一部分（「大概 hi」「abc 那个」「something like dfg」）、拼写相近，或通配 `hi*`、`*abcd*`；对不上任何名字的词自动忽略。厂商词等于它的平台：「gemini c 那个账号」就是 agy 的 c。命中多个就都算。
 - **随时查看**：`status [任意字段…] --quota` 按账号看：邮箱、是否登录、能不能用及原因、剩余额度百分比和重置时间、冷却、最近一次 429 及等待、最近登录失败、上次登录及再次登录日期（设了 `platforms.<平台>.login_max_days` 时）、暂停、余额；`usage` 可按任意时间段（`--hours` / `--days` / `--since`）、按平台 / 账号 / 模型 / 强度 / 对话分组、按小时 / 天 / 周分桶统计 token、缓存占比、运行时长和费用；`config [键]` 看任一设置及它来自默认值还是你的配置，`config <键> <值>` 修改、`--unset` 恢复默认、`--paths` 看文件位置；另有 `tiers`、`models`、`account list`、`sessions`。
 
+- **一切靠配置，对话就能改**：默认值 `defaults.json` < 全局 `~/.config/foreman/config.json` < 项目 `.foreman/config.json`（从任务所在目录往上找）< 单次任务参数。`foreman config list` 列出每项的值和来自哪一层；`config` / `tier` / `approval` 修改（加 `--project` 写项目层），`--unset` / `reset` 恢复下一层的值。改行为不需要改 skill。
+
 安装、用法、配置位置和代码结构见 [README.md](README.md)；智能体读的是 [skills/foreman/SKILL.md](skills/foreman/SKILL.md)。
 
 ## 许可

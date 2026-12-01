@@ -493,7 +493,7 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
                 continue
             try:
                 model, effort = catalog.pick(config, cand.provider, cand.model, cand.version, cand.effort,
-                                             cand.fast, cand.exact)
+                                             cand.fast, cand.exact, account=cand.account)
             except (LookupError, RuntimeError) as e:
                 tried.append(f"{cand.label()}: {one_line(e, 160)}")
                 continue
