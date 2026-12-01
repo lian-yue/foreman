@@ -15,6 +15,7 @@ or an API, and get one clean report back, the way a subagent would return.
   tiers     the routing table;  migrate: import the old ~/.claude/foreman setup
 """
 import argparse
+from datetime import timedelta
 import json
 import os
 import sys
@@ -233,43 +234,108 @@ def _fmt_quota(rows):
                      for r in rows)
 
 
+def _ago(stamp_text):
+    t = store.parse_time(stamp_text)
+    days = (store.now() - t).total_seconds() / 86400
+    return f"{t:%m-%d %H:%M} ({days:.0f}d ago)" if days >= 1 else f"{t:%m-%d %H:%M}"
+
+
+def account_state(config, state, p, name, rec, probe):
+    """Everything known about one account, from the cache and state (a quota probe only with
+    `probe`, and only where the platform has a free one)."""
+    cand = routing.Candidate(p, name, p.settings.get("default_model") or "", "high", (0, 0))
+    info = {"provider": p.name, "account": name, "email": rec.get("email"), "priority": accounts.priority(config, p, name),
+            "share": p.shares(name) if p.kind == "cli" else None}
+    quota = status.get(f"quota|{cand.key}")
+    if quota is None and probe:
+        quota = routing.check_quota(config, cand) and status.get(f"quota|{cand.key}")
+    info["quota"] = quota
+    info["paused"] = routing.paused(state, cand)
+    info["self"] = p.kind == "cli" and req_mod.is_self(config, None, p.name, name)
+    if p.kind == "api":
+        info["signed_in"] = bool(p.key(name))
+        info["blocked"] = (state.get("api_blocked") or {}).get(cand.key)
+        bal = apis.balance(state, p.name, name)
+        info["balance"] = {"stated": bal[0], "spent": bal[1], "left": bal[2]} if bal else None
+        info["spent_total"] = (state.get("api_spent_total") or {}).get(cand.key)
+    else:
+        info["signed_in"] = routing.signed_in(config, cand)
+    info["cooldowns"] = [{"scope": sc, "until": v["until"], "reason": v["reason"], "check_due": due}
+                         for sc, v, due in status.cooldowns(cand.key)]
+    info["events"] = (state.get("events") or {}).get(cand.key, {})
+    max_days = p.settings.get("login_max_days") if p.kind == "cli" else None
+    login = info["events"].get("login")
+    if login and max_days:
+        info["login_due"] = store.stamp(store.parse_time(login["at"]) + timedelta(days=max_days))
+    why = routing.unavailable(config, state, cand)
+    info["ready"] = not why and not info["self"]
+    info["why_not"] = "this is you (use your own subagent)" if info["self"] else why
+    return info
+
+
 def cmd_status(args):
     config, providers = setup()
     state = store.load_state()
     if args.refresh:
         status.drop()
     host = req_mod.host_platform()
-    print(f"host: {host or 'unknown'} · cache TTL {config.get('cache_ttl_minutes', 60)} min · "
-          f"config {store.CONFIG_FILE}")
+    out = []
     for p in providers.values():
         if args.provider and p.name != args.provider:
             continue
-        head = f"\n{p.name}" + (" (host: use your own subagent)" if p.name == host else "")
         if p.kind == "cli" and not p.installed():
-            print(head + f": {p.binary} not installed")
+            out.append({"provider": p.name, "installed": False})
             continue
-        print(head + f"  [{p.kind}, {p.vendor}]")
         for name, rec in accounts.accounts(config, p):
+            if args.account and name != args.account:
+                continue
             if not rec.get("email") and p.kind == "cli":
                 rec = dict(rec, email=accounts.remember_identity(config, p, name))   # read locally, no request
-            cand = routing.Candidate(p, name, p.settings.get("default_model") or "", "high", (0, 0))
-            quota = status.get(f"quota|{cand.key}")
-            if quota is None and (args.refresh or args.quota):
-                quota = routing.check_quota(config, cand) and status.get(f"quota|{cand.key}")
-            why = routing.unavailable(config, state, cand)
-            cds = [f"{s} until {v['until'][5:16].replace('T', ' ')}" for s, v, _ in status.cooldowns(cand.key) if s != "all"]
-            line = f"  {accounts.label(name, rec):<32} prio {accounts.priority(config, p, name):<3} " \
-                   f"{'ready' if not why else 'NO: ' + why}" + (f" · cooling: {', '.join(cds)}" if cds else "")
-            if p.kind == "api":
-                bal = apis.balance(state, p.name, name)
-                spent = (state.get("api_spent_total") or {}).get(cand.key)
-                line += (f" · balance ~${bal[2]:.2f} of ${bal[0]:.2f}" if bal else " · balance not stated") + \
-                        (f" · spent ~${spent:.2f}" if spent else "")
-            print(line)
-            if quota:
-                print(f"      quota: {_fmt_quota(quota)}")
-        for a, b, why in accounts.duplicates(config, p):
-            print(f"  ! {a} and {b} look like the same sign-in: {why}")
+            out.append(account_state(config, state, p, name, rec, args.quota or args.refresh))
+    if args.json:
+        print(json.dumps({"host": host, "accounts": out, "paused": state.get("paused", [])}, indent=1,
+                         ensure_ascii=False, default=str))
+        return
+    print(f"host: {host or 'unknown'} · cache TTL {config.get('cache_ttl_minutes', 60)} min · "
+          f"`--quota` reads quota where free · `--refresh` checks everything now")
+    current = None
+    for a in out:
+        if a["provider"] != current:
+            current = a["provider"]
+            print(f"\n{current}" + ("  (not installed)" if a.get("installed") is False else ""))
+        if a.get("installed") is False:
+            continue
+        flag = "READY" if a["ready"] else f"NO: {a['why_not']}"
+        login = "signed in" if a["signed_in"] else "NOT signed in"
+        print(f"  {a['account']:<8} {a.get('email') or '-':<30} prio {a['priority']:<2} {login:<14} {flag}")
+        if a.get("quota"):
+            print("     quota left: " + "  ·  ".join(
+                f"{q['label']} {q['left']:.0f}%" + (f" (resets {q['reset'][5:16].replace('T', ' ')})" if q.get('reset') else "")
+                for q in a["quota"]))
+        for c in a["cooldowns"]:
+            print(f"     cooling: {c['scope']} until {c['until'][5:16].replace('T', ' ')} ({c['reason']})"
+                  + (" · due for a re-check" if c["check_due"] else ""))
+        if a.get("paused"):
+            print("     paused by you (foreman resume ...)")
+        ev = a["events"]
+        if ev.get("rate_limited"):
+            r = ev["rate_limited"]
+            print(f"     last 429: {_ago(r['at'])}" + (f", waited {r['wait']:.0f}s" if r.get("wait") else ", no short wait offered"))
+        if ev.get("auth_failed"):
+            print(f"     last sign-in failure: {_ago(ev['auth_failed']['at'])}")
+        if ev.get("login"):
+            print(f"     signed in via foreman: {_ago(ev['login']['at'])}"
+                  + (f" · re-login due ~{a['login_due'][5:16].replace('T', ' ')}" if a.get("login_due") else ""))
+        if a.get("balance"):
+            b = a["balance"]
+            print(f"     balance: ~${b['left']:.2f} left of ${b['stated']:.2f} (spent ~${b['spent']:.2f})")
+        if a.get("blocked"):
+            print(f"     API blocked since {a['blocked']['at'][5:16]}: out of quota/credit, until you ask for it again")
+        if a.get("share") is False:
+            print("     separate folder (share off)")
+    for p in providers.values():
+        for x, y, why in accounts.duplicates(config, p):
+            print(f"\n! {p.name} {x} and {y} look like the same sign-in: {why}")
     if state.get("paused"):
         print("\npaused: " + ", ".join(state["paused"]))
     newer = state.get("newer_versions") or []
@@ -310,9 +376,19 @@ def cmd_tiers(args):
 
 
 def cmd_usage(args):
-    """Tokens and cost of foreman's runs in a time window, per provider / account / model."""
-    from datetime import timedelta
-    cut = store.now() - timedelta(hours=args.hours)
+    """Tokens and cost of foreman's runs: any window (--hours / --days / --since), grouped by any of
+    provider / account / model, optionally split into hour / day / week buckets."""
+    if args.since:
+        cut = store.parse_time(args.since if "T" in args.since or " " in args.since else args.since + "T00:00:00")
+        if cut.tzinfo is None:
+            cut = cut.astimezone()
+    else:
+        cut = store.now() - timedelta(hours=args.hours if args.hours is not None else 24 * (args.days or 1))
+    by = [b.strip() for b in args.by.split(",") if b.strip()]
+    bad = [b for b in by if b not in ("provider", "account", "model", "effort", "conversation")]
+    if bad:
+        die(f"--by takes provider, account, model, effort, conversation (got {', '.join(bad)})")
+    fmt = {"hour": "%m-%d %H:00", "day": "%Y-%m-%d", "week": "%G-W%V", None: None}[args.bucket]
     rows = {}
     try:
         lines = runner.USAGE_FILE.read_text().splitlines()
@@ -323,29 +399,39 @@ def cmd_usage(args):
             u = json.loads(line)
         except ValueError:
             continue
-        if store.parse_time(u["at"]) < cut or (args.provider and u["provider"] != args.provider):
+        at = store.parse_time(u["at"])
+        if at < cut or (args.provider and u["provider"] != args.provider) or (args.account and u["account"] != args.account):
             continue
-        key = (u["provider"], u["account"], u.get("model") or "?") if not args.by_provider else (u["provider"], "", "")
-        r = rows.setdefault(key, {"runs": 0, "in": 0, "cached": 0, "out": 0, "usd": 0.0, "billed": u.get("billed")})
+        key = ((at.strftime(fmt),) if fmt else ()) + tuple(str(u.get(b) or "?") for b in by)
+        r = rows.setdefault(key, {"runs": 0, "in": 0, "cached": 0, "out": 0, "usd": 0.0, "billed": 0.0, "secs": 0.0})
         tk = u.get("tokens") or {}
         r["runs"] += 1
         r["in"] += tk.get("input", 0)
         r["cached"] += tk.get("cached_input", 0)
         r["out"] += tk.get("output", 0)
         r["usd"] += u.get("usd") or 0
+        r["billed"] += (u.get("usd") or 0) if u.get("billed") else 0
+        r["secs"] += u.get("seconds") or 0
+    if args.json:
+        print(json.dumps([dict(zip(([args.bucket] if fmt else []) + by, k), **v) for k, v in sorted(rows.items())],
+                         indent=1, ensure_ascii=False))
+        return
     M = lambda n: f"{n / 1e6:,.2f}M"
-    print(f"last {args.hours:g}h (since {cut:%m-%d %H:%M}); USD is the real spend for APIs, the API-price "
-          f"equivalent for subscription platforms")
-    print(f"{'provider':<14}{'account':<10}{'model':<28}{'runs':>5}{'input':>11}{'cache%':>8}{'output':>10}{'USD':>10}")
-    tot = {"runs": 0, "in": 0, "cached": 0, "out": 0, "usd": 0.0}
-    for (p, a, m), r in sorted(rows.items(), key=lambda kv: -(kv[1]["in"] + kv[1]["out"])):
-        print(f"{p:<14}{a:<10}{m[:27]:<28}{r['runs']:>5}{M(r['in']):>11}{100 * r['cached'] / max(r['in'], 1):>7.1f}%"
-              f"{M(r['out']):>10}{r['usd']:>9.2f}{'' if r['billed'] else '~'}")
+    cols = ([args.bucket] if fmt else []) + by
+    widths = [12 if c == args.bucket else (28 if c in ("model", "conversation") else 14) for c in cols]
+    print(f"since {cut:%Y-%m-%d %H:%M} · USD: billed = real API spend, ~ = API-price equivalent of subscription use")
+    print("".join(f"{c:<{w}}" for c, w in zip(cols, widths)) + f"{'runs':>6}{'input':>11}{'cache%':>8}{'output':>10}"
+          f"{'hours':>7}{'USD':>10}{'billed':>9}")
+    order = sorted(rows.items()) if fmt else sorted(rows.items(), key=lambda kv: -(kv[1]["in"] + kv[1]["out"]))
+    tot = {"runs": 0, "in": 0, "cached": 0, "out": 0, "usd": 0.0, "billed": 0.0, "secs": 0.0}
+    for key, r in order:
+        print("".join(f"{str(k)[:w - 1]:<{w}}" for k, w in zip(key, widths)) + f"{r['runs']:>6}{M(r['in']):>11}"
+              f"{100 * r['cached'] / max(r['in'], 1):>7.1f}%{M(r['out']):>10}{r['secs'] / 3600:>7.1f}"
+              f"{r['usd']:>9.2f}{'~' if r['usd'] > r['billed'] else ' '}{r['billed']:>8.2f}")
         for k in tot:
             tot[k] += r[k]
-    print(f"{'TOTAL':<52}{tot['runs']:>5}{M(tot['in']):>11}{100 * tot['cached'] / max(tot['in'], 1):>7.1f}%"
-          f"{M(tot['out']):>10}{tot['usd']:>9.2f}")
-    print("(~ = API-price equivalent, not billed; quota left per account: foreman status --quota)")
+    print(f"{'TOTAL':<{sum(widths)}}{tot['runs']:>6}{M(tot['in']):>11}{100 * tot['cached'] / max(tot['in'], 1):>7.1f}%"
+          f"{M(tot['out']):>10}{tot['secs'] / 3600:>7.1f}{tot['usd']:>9.2f} {tot['billed']:>8.2f}")
 
 
 def _config_get(obj, path):
@@ -503,6 +589,7 @@ def cmd_account(args):
         print(f"{p.name} account {name}: sign in with the account you want for it ({' '.join(cmd)}), then exit. "
               f"Afterwards: foreman account label {p.name} {name}", flush=True)
         status.drop(f"login|{p.name}/{name}")
+        runner.note_event(routing.Candidate(p, name, "", "", (0, 0)), "login")
         if os.name == "nt":
             import subprocess
             sys.exit(subprocess.call(cmd, env=env))
@@ -656,6 +743,8 @@ def main():
     rs.set_defaults(fn=cmd_resolve)
     st = sub.add_parser("status", help="providers, accounts, quota, cooldowns, balances")
     st.add_argument("provider", nargs="?")
+    st.add_argument("account", nargs="?")
+    st.add_argument("--json", action="store_true")
     st.add_argument("--quota", action="store_true", help="read quota where the platform has a free probe (cached)")
     st.add_argument("--refresh", action="store_true", help="ignore the cache: check everything now")
     st.set_defaults(fn=cmd_status)
@@ -666,10 +755,15 @@ def main():
     rf = sub.add_parser("refresh", help="forget the status cache (all, or one provider's model list)")
     rf.add_argument("provider", nargs="?")
     rf.set_defaults(fn=cmd_refresh)
-    us = sub.add_parser("usage", help="tokens and cost of foreman's runs (default: last 24 h)")
+    us = sub.add_parser("usage", help="tokens and cost: any window, grouped and bucketed as you like")
     us.add_argument("provider", nargs="?")
-    us.add_argument("--hours", type=float, default=24)
-    us.add_argument("--by-provider", action="store_true")
+    us.add_argument("account", nargs="?")
+    us.add_argument("--hours", type=float, help="last N hours (default 24)")
+    us.add_argument("--days", type=float, help="last N days")
+    us.add_argument("--since", help="from a date/time, e.g. 2026-12-01 or 2026-12-01T08:00")
+    us.add_argument("--by", default="provider,account,model", help="group by: provider, account, model, effort, conversation")
+    us.add_argument("--bucket", choices=["hour", "day", "week"], help="split into time buckets")
+    us.add_argument("--json", action="store_true")
     us.set_defaults(fn=cmd_usage)
     cf = sub.add_parser("config", help="show settings (all, or one dotted key), set or unset your own value")
     cf.add_argument("key", nargs="?", help="dotted path, e.g. cache_ttl_minutes, tiers.medium, accounts.agy")
