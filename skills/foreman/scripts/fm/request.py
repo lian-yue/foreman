@@ -172,8 +172,9 @@ def parse(text, config, providers):
     spec["family"] = family
 
     # Accounts: remaining words that match an account of the provider (or of exactly one provider).
-    rest = [w for w in words if w not in used and w != "api"] + \
-        [x for x in accounts.patterns(raw) if "*" in x]          # globs and "X 开头 / 包含 X / X 结尾"
+    effort_words = {"low", "medium", "med", "high", "xhigh", "max", "ultra", "fast", "api", "高", "中", "低", "超高", "极高", "最高"}
+    rest = [w for w in accounts.patterns(raw) if w not in used and w not in effort_words
+            and not re.fullmatch(r"\d+(\.\d+)*", w)]                   # any language, any phrasing
     if provider and provider in providers:
         if DEFAULT_ACCOUNT_RE.search(raw):
             spec["accounts"] = [accounts.accounts(config, providers[provider])[0][0]]
