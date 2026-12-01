@@ -15,10 +15,11 @@ or an API, and get one clean report back, the way a subagent would return.
   tiers     the routing table;  migrate: import the old ~/.claude/foreman setup
 """
 import argparse
-from datetime import timedelta
 import json
 import os
+import re
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -89,6 +90,11 @@ def cmd_run(args):
         if p.kind == "api" and not args.user_asked:
             die(f"{p.name} is used only when the user asks for it; pass --user-asked once they have", runner.EXIT_NOT_ASKED)
         cands = routing.named_candidates(config, p, spec, effort or "high")
+        if p.kind == "api":
+            # The user asked for this API again: that lifts a quota block on the accounts asked for.
+            keys = {c.key for c in cands}
+            store.update_state(lambda st: [st.get("api_blocked", {}).pop(k) for k in list(st.get("api_blocked", {}))
+                                           if k in keys])
         if args.exact_model:
             for c in cands:
                 c.exact = True
@@ -101,9 +107,14 @@ def cmd_run(args):
         if effort:
             for c in cands:
                 c.effort = effort
-    excl = {x.strip().lower() for x in (args.exclude or "").split(",") if x.strip()}
-    if excl:
-        cands = [c for c in cands if not ({c.provider.name, c.key, c.model, c.account} & excl)]
+    if args.exclude:
+        # "不要用 X": X through the same selector (platform, vendor word, account, fuzzy) plus model families.
+        words = [w for w in re.split(r"[,，\s]+", args.exclude) if w]
+        families = set(req_mod.family_words(providers))
+        fams = {w.lower() for w in words if w.lower() in families}
+        rest = [w for w in words if w.lower() not in families]
+        keys = {f"{p}/{a}" for p, a in req_mod.select(" ".join(rest), config, providers)} if rest else set()
+        cands = [c for c in cands if c.key not in keys and c.model.lower() not in fams]
     if not cands:
         die("no candidate for this task (check `foreman tiers`, accounts and --exclude)", runner.EXIT_NONE)
 
@@ -111,7 +122,8 @@ def cmd_run(args):
     job = argparse.Namespace(mode=args.mode, cd=str(Path(args.cd).expanduser().resolve()), add_dir=args.add_dir,
                              image=args.image, schema=args.schema, resume=None, quiet=args.quiet,
                              oneshot=args.oneshot, files=args.file,
-                             timeout=args.timeout or (config.get("tier_timeout_seconds", {}).get(tier) if tier else 0))
+                             timeout=args.timeout or (config.get("tier_timeout_seconds", {}).get(tier) if tier else
+                                                      int(config.get("default_timeout_seconds", 1800))))
     if not Path(job.cd).is_dir():
         die(f"--cd {job.cd} is not a directory")
     if not args.quiet:
@@ -135,6 +147,8 @@ def cmd_send(args):
         die(f"'{args.name}' is still running; follow it with `foreman watch {args.name} -f` and send when it ends")
     p = provider_or_die(providers, rec["provider"])
     oneshot = rec.get("mode") == "oneshot"
+    if not Path(rec["cd"]).is_dir():
+        die(f"'{args.name}' worked in {rec['cd']}, which no longer exists")
     if not oneshot and not rec.get("session"):
         die(f"'{args.name}' stopped before the agent opened a conversation; start a new run")
     prompt = runner.read_prompt(args.prompt, args.prompt_file)
@@ -308,7 +322,7 @@ def cmd_status(args):
             continue
         flag = "READY" if a["ready"] else f"NO: {a['why_not']}"
         login = "signed in" if a["signed_in"] else "NOT signed in"
-        print(f"  {a['account']:<8} {a.get('email') or '-':<30} prio {a['priority']:<2} {login:<14} {flag}")
+        print(f"  {accounts.shown(a['account']):<8} {a.get('email') or '-':<30} prio {a['priority']:<2} {login:<14} {flag}")
         if a.get("quota"):
             print("     quota left: " + "  ·  ".join(
                 f"{q['label']} {q['left']:.0f}%" + (f" (resets {q['reset'][5:16].replace('T', ' ')})" if q.get('reset') else "")
@@ -632,7 +646,7 @@ def _targets(words):
     when they select no account, the words themselves (a model family such as "carbon")."""
     config, providers = setup()
     families = set(req_mod.family_words(providers))
-    fams = [w for w in words if w.lower() in families]           # "carbon": a model family
+    fams = [f"model:{w.lower()}" for w in words if w.lower() in families]    # "carbon": a model family
     words = [w for w in words if w.lower() not in families]
     if not words:
         return fams

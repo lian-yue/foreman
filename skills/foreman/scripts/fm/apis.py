@@ -69,7 +69,7 @@ def estimate_cost(config, model, tokens):
 
 
 def venv_python():
-    v = store.DATA_DIR / "venv" / "bin" / "python"
+    v = store.DATA_DIR / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     return str(v) if v.exists() else None
 
 
@@ -110,8 +110,11 @@ def agent_env(api, account, home):
         shared.mkdir(parents=True, exist_ok=True)
         link = home / ".gemini" / "tmp"
         link.parent.mkdir(parents=True, exist_ok=True)
-        if not link.is_symlink():
-            link.symlink_to(shared)
+        if not link.is_symlink() and not link.exists():
+            try:
+                link.symlink_to(shared, target_is_directory=True)
+            except OSError:                       # Windows without symlink rights: sessions resume
+                link.mkdir(parents=True, exist_ok=True)   # only in the mode they started in
         env.update(HOME=str(home), TERM="dumb", GEMINI_API_KEY=key, NO_COLOR="1")
         if base:
             env["GOOGLE_GEMINI_BASE_URL"] = base

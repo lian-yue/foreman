@@ -4,7 +4,6 @@ A list is read from the platform at most once per TTL; a model named but not in 
 refreshes it once (a new version may have come out). `foreman refresh` drops the cache.
 """
 from . import accounts, apis, models, status, store
-from .providers import MAIN
 
 
 def catalog(config, provider, fresh=False):
@@ -13,15 +12,24 @@ def catalog(config, provider, fresh=False):
         hit = status.get(key)
         if hit is not None:
             return hit
-    account = next((n for n, _ in accounts.accounts(config, provider) if provider.signed_in(n)), MAIN) \
-        if provider.kind == "api" else MAIN
-    if provider.kind == "api":
-        res = apis.call(provider, account, {"action": "models"}, timeout=60)
-        if not res.get("ok"):
-            raise RuntimeError(res.get("error") or "model listing failed")
-        ids = [i for i in res["text"].splitlines() if i]
-    else:
-        ids = provider.catalog(account)
+    # The first account that answers (main may be signed out while others work).
+    ids, errors = None, []
+    for account, _ in accounts.accounts(config, provider):
+        try:
+            if provider.kind == "api":
+                if not provider.key(account):
+                    continue
+                res = apis.call(provider, account, {"action": "models"}, timeout=60)
+                if not res.get("ok"):
+                    raise RuntimeError(res.get("error") or "model listing failed")
+                ids = [i for i in res["text"].splitlines() if i]
+            else:
+                ids = provider.catalog(account)
+            break
+        except (RuntimeError, ValueError, OSError) as e:
+            errors.append(f"{account}: {str(e)[:200]}")
+    if ids is None:
+        raise RuntimeError("; ".join(errors) or f"no {provider.name} account to list models with")
     _note_newer(provider, ids)
     return status.put(key, ids, config)
 
@@ -45,6 +53,9 @@ def pick(config, provider, family, version=None, effort=None, fast=False, exact=
     version (or the asked one). A miss refreshes the list once before failing."""
     if exact:
         return family, effort
+    if provider.name == "claude" and version:
+        # Claude Code takes full ids: "opus 4.8" -> claude-opus-4-8 (its aliases are always the newest).
+        return f"claude-{family.lower()}-{version.replace('.', '-')}", effort
     for fresh in (False, True):
         try:
             return models.resolve(catalog(config, provider, fresh=fresh), family, version, effort, fast)

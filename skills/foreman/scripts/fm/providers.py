@@ -52,11 +52,43 @@ def _link(src, dst):
 
 
 def home_env(home):
-    """Environment pointing a process's home at `home` (HOME, and USERPROFILE on Windows)."""
-    env = dict(os.environ, HOME=str(home))
+    """Environment pointing a process's home at `home`: HOME, the XDG folders (Linux CLIs keep config
+    and file credentials there) and, on Windows, USERPROFILE / APPDATA / LOCALAPPDATA."""
+    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), XDG_CACHE_HOME=str(home / ".cache"),
+               XDG_DATA_HOME=str(home / ".local" / "share"), XDG_STATE_HOME=str(home / ".local" / "state"))
     if os.name == "nt":
-        env["USERPROFILE"] = str(home)
+        env.update(USERPROFILE=str(home), APPDATA=str(home / "AppData" / "Roaming"),
+                   LOCALAPPDATA=str(home / "AppData" / "Local"))
+        for d in ("Roaming", "Local"):
+            (home / "AppData" / d).mkdir(parents=True, exist_ok=True)
     return env
+
+
+# Shared folders that hold every app's data: mirrored entry by entry, minus the platform's own.
+APP_DATA_DIRS = (".config", ".cache", ".local/share", ".local/state", "Library/Application Support", "Library/Caches")
+
+
+def mirror_except(real, dest, own_words):
+    """`dest` as a real folder linking every entry of `real` except those whose name contains one of
+    `own_words` (the platform's own app data: kept apart). A whole-folder link from before is
+    replaced by this per-entry mirror; links to entries now kept apart are removed."""
+    if dest.is_symlink():
+        dest.unlink()
+    dest.mkdir(parents=True, exist_ok=True)
+    own = lambda n: any(w in n.lower() for w in own_words)
+    for target in list(dest.iterdir()):
+        if target.is_symlink() and own(target.name) and _points_to(target, real / target.name):
+            target.unlink()
+    if real.is_dir():
+        for entry in real.iterdir():
+            if not own(entry.name):
+                _link(entry, dest / entry.name)
+
+
+def _points_to(link, path):
+    """Whether a symlink points to `path` (Windows reports \\?\-prefixed targets)."""
+    target = os.readlink(link)
+    return target.removeprefix("\\\\?\\") == str(path)
 
 
 def share_tree(real, dest, shared, nested=None):
@@ -68,7 +100,7 @@ def share_tree(real, dest, shared, nested=None):
     dest.mkdir(parents=True, exist_ok=True)
     nested = nested or {}
     for target in list(dest.iterdir()):
-        if target.is_symlink() and os.readlink(target) == str(real / target.name) and target.name not in nested \
+        if target.is_symlink() and _points_to(target, real / target.name) and target.name not in nested \
                 and not any(fnmatch.fnmatch(target.name, pat) for pat in shared):
             target.unlink()
     if not real.is_dir():
@@ -82,7 +114,7 @@ def share_tree(real, dest, shared, nested=None):
             _link(entry, target)
 
 
-def isolated_home(home, nested):
+def isolated_home(home, nested, own_words=()):
     """A HOME for one extra account of a platform with no config-dir variable. Everything in the real
     HOME is linked in for the agent's own commands (git config, toolchains...), except Library and
     the platform's folders, which `nested` mirrors by whitelist. macOS keychain lookups follow HOME,
@@ -90,19 +122,27 @@ def isolated_home(home, nested):
     each use); Preferences are linked one by one except the keychain search list, so the real search
     list is never touched and no "keychain not found" dialog comes up."""
     home.mkdir(parents=True, exist_ok=True)
+    tops = {d.split("/")[0] for d in APP_DATA_DIRS}
     for entry in REAL_HOME.iterdir():
-        if entry.name == "Library":
+        if entry.name == "Library" or (own_words and entry.name in tops):
             continue
         if entry.name in nested:
             if not (home / entry.name).is_symlink():
                 share_tree(entry, home / entry.name, *nested[entry.name])
         else:
             _link(entry, home / entry.name)
+    if own_words:
+        mirror_except(REAL_HOME / ".local", home / ".local", ("share", "state"))
+        for rel in APP_DATA_DIRS:
+            if not rel.startswith("Library/"):
+                mirror_except(REAL_HOME / rel, home / rel, own_words)
     lib, real_lib = home / "Library", REAL_HOME / "Library"
     if sys.platform == "darwin" and real_lib.is_dir():
         lib.mkdir(exist_ok=True)
         for entry in real_lib.iterdir():
-            if entry.name not in ("Keychains", "Preferences"):
+            if entry.name in ("Application Support", "Caches") and own_words:
+                mirror_except(entry, lib / entry.name, own_words)
+            elif entry.name not in ("Keychains", "Preferences"):
                 _link(entry, lib / entry.name)
         prefs = lib / "Preferences"
         if prefs.is_symlink():
@@ -133,6 +173,8 @@ def _jwt_email(token):
 class Provider:
     """A CLI platform. Subclasses fill in what differs."""
     kind = "cli"
+    APP_WORDS = ()              # names of its app-data folders (Application Support, ~/.config...) kept apart
+    free_probe = False          # quota() asks the service live without spending tokens (re-checks cooldowns)
     name = vendor = binary = backend = ""
     aliases = ()
     login_hint = ""
@@ -157,8 +199,9 @@ class Provider:
         """A HOME of the account's own for a platform with no config-dir variable; `nested`
         says how its platform folders mirror the main ones (all private when not sharing)."""
         if not self.shares(account):
-            nested = {name: ((), None) for name in nested}
-        isolated_home(self.account_dir(account), nested)
+            off = lambda spec: ((), {k: off(v) for k, v in (spec[1] or {}).items()} or None)
+            nested = {name: off(spec) for name, spec in nested.items()}
+        isolated_home(self.account_dir(account), nested, self.APP_WORDS)
 
     def account_dir(self, account):
         """The folder an extra account signs in to: its configured "home", else one under the
@@ -197,9 +240,10 @@ class Provider:
         return None
 
     def quota_scopes(self, model_id):
-        """Which cooldown scopes stop this model: always 'all', plus pools/families where the
-        platform meters them apart."""
-        return ["all"]
+        """Which cooldown scopes stop this model: 'all', and its family (a per-model limit, e.g.
+        Cursor's "usage limit for Opus", stops only that family)."""
+        from .models import families_of
+        return ["all"] + [f"family:{f}" for f in families_of(model_id)]
 
     def installed(self):
         return bool(shutil.which(self.binary))
@@ -329,6 +373,7 @@ class Grok(Provider):
 
 class Cursor(Provider):
     name, vendor, binary, backend, aliases = "cursor", "cursor", "cursor-agent", "cursor", ("cursor", "cursor-agent")
+    APP_WORDS = ("cursor",)
 
     def env(self, account):
         d = self.account_dir(account)
@@ -363,6 +408,8 @@ class Cursor(Provider):
 
 class Agy(Provider):
     name, vendor, binary, backend, aliases = "agy", "google", "agy", "agy", ("agy", "antigravity")
+    APP_WORDS = ("antigravity", "gemini")
+    free_probe = True
     # ~/.gemini: settings, MCP servers, skills and plugins only; the Gemini CLI's and the app's
     # sign-ins, agy's token, conversations, project ids and installation ids stay the account's own.
     GEMINI_SHARED = ("settings.json", "trustedFolders.json", "GEMINI.md", "skills", "extensions")
@@ -392,7 +439,19 @@ class Agy(Provider):
         return None
 
     def signed_in(self, account):
-        return self.quota(account) is not None
+        """A saved sign-in, checked locally (a probe that fails on a network blip must not mark the
+        account signed out): the token file, or the keychain item (attributes only, no secret)."""
+        home = self.account_dir(account) or REAL_HOME
+        if (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").is_file():
+            return True
+        if sys.platform != "darwin":
+            return self.quota(account) is not None
+        cmd = ["security", "find-generic-password", "-s", "gemini", "-a", "antigravity"]
+        kc = home / "Library" / "Keychains" / "login.keychain-db"
+        if account != MAIN:
+            cmd.append(str(kc))
+        code, _, _ = run_quiet(cmd, timeout=10, env=self.env(account))
+        return code == 0
 
     def catalog(self, account):
         code, out, err = run_quiet(["agy", "models"], env=self.env(account))

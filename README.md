@@ -51,6 +51,14 @@ $F pause cursor;  $F resume cursor;  $F clear agy/b
 
 `skills/foreman/SKILL.md` is what the agent reads. Settings go in `~/.config/foreman/config.json`, merged over [defaults.json](skills/foreman/defaults.json) (tiers, platforms, APIs, prices, TTL); keys, balances, sessions and extra-account sign-ins in `~/.local/share/foreman/`; the status cache in the user cache folder (`~/Library/Caches/foreman`, `~/.cache/foreman`). `FOREMAN_HOME` puts all three under one folder. `foreman migrate` imports the previous `~/.claude/foreman` setup without changing it.
 
+## Known limits
+
+- agy, Cursor and the Gemini CLI take the prompt as a command-line argument: very long briefs can hit the OS argument limit (the run then moves on to the next candidate), and local users can see the prompt in `ps`. Pass long material as files the agent reads.
+- "Files changed" is the repository's `git status` before and after: parallel runs in one repository see each other's edits.
+- An API agent run gets its key in its environment (the vendor CLI needs it there); a command the agent runs could print it.
+- Shared files (the per-platform whitelist) are the main setup's own files: a CLI that rewrites its settings changes them for every sharing account. Use `account share ... off` for an account that must not.
+- Same machine, same network: platforms can still see that accounts share a device and an IP; separating files does not change that.
+
 ## Layout
 
 `scripts/foreman.py` (commands) on top of `scripts/fm/`: `store` (files, locking), `status` (TTL cache, cooldowns), `providers` (per-platform accounts, identity, models, quota), `models` (id → vendor/family/version, resolution), `request` (free text → provider/accounts/model/effort, host detection), `accounts`, `routing` (candidates, availability, balancing), `run` (attempts, fallback, transcripts, reports), `backends` (per-CLI command and output parsing), `apis` + `api_call.py` (keys, balances, one-shot calls), `errors` (quota / 429 / reset times).

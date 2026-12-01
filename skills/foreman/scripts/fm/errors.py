@@ -8,11 +8,12 @@ from .store import now
 # Words that mean "this provider ran out of quota/credits", checked only on failed runs.
 QUOTA_RE = re.compile(
     r"usage[ _-]?limit|quota|insufficient[ _-]?(credits?|balance|funds)|out of (credits|requests)"
-    r"|credit balance|limit (has been )?(reached|exceeded)|upgrade (your|to a) plan|billing"
+    r"|credit balance|balance (is )?exhausted|payment required|\b402\b|upgrade (your|to a) plan|billing"
     r"|spend(ing)? limit|resource[ _]exhausted|额度|限额|余额不足",
     re.I)
 # A per-minute rate limit: retry after a short wait. A 429 that says quota is a quota.
-RATE_RE = re.compile(r"\b429\b|rate[ _-]?limit|too many requests|requests per minute|overloaded|capacity", re.I)
+RATE_RE = re.compile(r"\b429\b|rate[ _-]?limit|too many requests|requests per minute|overloaded|capacity"
+                     r"|limit (has been )?(reached|exceeded)", re.I)
 RETRY_AFTER_RE = re.compile(r"retry[ _-]?(?:after|delay|in)\D{0,12}(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)?", re.I)
 
 
@@ -25,12 +26,23 @@ def retry_after(text):
     return n / 1000 if (m.group(2) or "").lower() == "ms" else n
 
 
+# The run never started because this account can't use the model: try the next candidate.
+MODEL_RE = re.compile(r"cannot use this model|model\b.{0,40}\b(not found|not available|unavailable|not supported|"
+                      r"does not exist|is not enabled)|unknown model|invalid model|no such model", re.I)
+
+
 def classify(text):
-    """'quota' | 'rate' | None for a failed run's error text."""
-    if QUOTA_RE.search(text or ""):
-        return "quota"
-    if RATE_RE.search(text or ""):
+    """'quota' | 'rate' | 'setup' (model not usable here) | None for a failed run's error text.
+    A rate limit that offers a wait is a rate limit even when it also says "limit exceeded"."""
+    text = text or ""
+    if RATE_RE.search(text) and retry_after(text) is not None:
         return "rate"
+    if QUOTA_RE.search(text):
+        return "quota"
+    if RATE_RE.search(text):
+        return "rate"
+    if MODEL_RE.search(text or ""):
+        return "setup"
     return None
 
 
@@ -55,7 +67,7 @@ def _reset_in(seg, base):
     m = re.search(r"(?<!\d)(1[6-9]\d{8})(\d{3})?(?!\d)", seg)            # unix time, seconds or milliseconds
     if m:
         return datetime.fromtimestamp(int(m.group(1))).astimezone()
-    m = re.search(r"((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*(?:and\s+)?)+)", seg, re.I)
+    m = re.search(r"((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])[\s,]*(?:and\s+)?)+)", seg, re.I)
     if m and re.search(r"\bin\b|after|within|wait", seg[:m.start()], re.I):
         total = sum(float(n) * _UNIT_SECONDS[u[0].lower()] for n, u in
                     re.findall(r"(\d+(?:\.\d+)?)\s*([a-z]+)", m.group(1), re.I))
@@ -63,9 +75,10 @@ def _reset_in(seg, base):
     parts = re.findall(r"(\d+(?:\.\d+)?)\s*(小时|分钟|天|时|分|秒)", seg)
     if parts:
         return base + timedelta(seconds=sum(float(n) * _UNIT_SECONDS[u] for n, u in parts))
-    m = re.search(r"(?<![\d:])(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap]\.?m\.?)?", seg, re.I)
+    m = re.search(r"(?<![\d:])(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap]\.?m\.?)?", seg, re.I) or \
+        re.search(r"(?<![\d:])(\d{1,2})()\s*([ap]\.?m\.?)(?![a-z])", seg, re.I)
     if m:
-        hour, minute, ampm = int(m.group(1)), int(m.group(2)), (m.group(3) or "").lower().replace(".", "")
+        hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower().replace(".", "")
         if ampm == "pm" and hour < 12:
             hour += 12
         if ampm == "am" and hour == 12:

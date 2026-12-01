@@ -37,11 +37,17 @@ def priority(config, provider, name):
     return None
 
 
+def shown(name):
+    """How an account is shown: the unnamed default one as "default"."""
+    return "default" if name == MAIN else name
+
+
 def label(name, rec):
-    return f"{name} ({rec['email']})" if rec.get("email") else name
+    return f"{shown(name)} ({rec['email']})" if rec.get("email") else shown(name)
 
 
-DEFAULT_WORDS = ("main", "default", "默认", "主", "主账号", "默认账号")
+# The default account is the platform's own unnamed setup (its default folders); stored as "main".
+DEFAULT_WORDS = ("main", "default", "primary", "默认", "缺省", "主", "主要", "主账号", "默认账号", "默认目录", "主要的")
 def patterns(text):
     """The words of free text that may name an account, in any language and any phrasing: runs of
     letters/digits/email characters (globs like hi* or *abcd* kept), and runs of other scripts
@@ -63,8 +69,9 @@ def word_matches(word, name, rec):
     """Whether one word names this account: exactly, by glob, as part of a name or email (2+
     characters: start, middle or end alike), a name written inside a longer non-Latin word, or
     close to one (3+ characters, a typo or two)."""
-    if name == MAIN and word in DEFAULT_WORDS:          # the default folder: by these words exactly
-        return True
+    if name == MAIN and (word in DEFAULT_WORDS or (not word.isascii() and any(
+            len(d) >= 2 and not d.isascii() and d in word for d in DEFAULT_WORDS))):
+        return True                                      # the default folder: by these words ("那个默认的")
     names = _names_of(name, rec)
     if any(ch in word for ch in "*?["):
         return any(fnmatch.fnmatch(n, word) for n in names)
