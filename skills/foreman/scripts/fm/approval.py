@@ -50,8 +50,9 @@ def chain_of(config, job):
 
 
 def intercepts(config, job):
-    """Whether the run needs its permission requests (anything but a bare auto chain)."""
-    return chain_of(config, job) != ["auto"]
+    """Whether the run needs its permission requests: any chain but a bare "auto", or a read-only
+    run that may still write some places (only the approvals can tell those apart)."""
+    return chain_of(config, job) != ["auto"] or getattr(job, "read_only", False)
 
 
 def _match(pattern, req, scope):
@@ -65,26 +66,55 @@ def _match(pattern, req, scope):
     return any(fnmatch.fnmatch(s, glob) for s in subjects if s)
 
 
+def glob_match(path, pattern):
+    """Path globs: `**` any number of folders (none included), `*` / `?` within one name."""
+    import re
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pattern[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return re.fullmatch(out, path) is not None
+
+
+def read_only(job):
+    """A read-only run: nothing may be written except what --writes names and the temp folders."""
+    return job.mode == "read" or getattr(job, "read_only", False)
+
+
 def writable_roots(job):
-    """Where a run may write without asking anyone: the folders it was given to write (--writes,
-    relative to its folder: often just a subfolder) or else its whole folder, plus --add-dir folders
-    and the temp folders. Anything else goes up the chain; it is not refused outright."""
+    """Where a run may write without asking anyone: the folders/globs it was given (--writes,
+    relative to its folder: a subfolder, or patterns like **/.cache/**), else its whole folder
+    (never for a read-only run), plus --add-dir folders and the temp folders."""
     import tempfile
-    given = getattr(job, "writes", None) or []
-    roots = [Path(job.cd) / w if not os.path.isabs(w) else Path(w) for w in given] or [Path(job.cd)]
-    roots += [Path(job.cd) / d if not os.path.isabs(d) else Path(d) for d in getattr(job, "add_dir", None) or []]
-    roots += [Path(tempfile.gettempdir()), Path("/tmp"), Path(os.environ.get("TMPDIR") or tempfile.gettempdir())]
-    return [r.resolve() for r in roots]
+    base = Path(job.cd)
+    given = [str(base / w) if not os.path.isabs(w) else w for w in getattr(job, "writes", None) or []]
+    if not given and not read_only(job):
+        given = [str(base)]
+    given += [str(base / d) if not os.path.isabs(d) else d for d in getattr(job, "add_dir", None) or []]
+    given += [tempfile.gettempdir(), "/tmp", os.environ.get("TMPDIR") or tempfile.gettempdir()]
+    out = []
+    for g in given:
+        cut = min([g.index(c) for c in "*?[" if c in g] or [len(g)])
+        resolved = str(Path(g[:cut]).resolve()) if cut else g
+        out.append(resolved.rstrip("/") + ("/" + g[cut:].lstrip("/") if cut < len(g) else ""))
+    return out
 
 
 def _writable(path, job):
-    p = Path(path) if os.path.isabs(path) else Path(job.cd) / path
-    p = p.resolve()
+    p = str((Path(path) if os.path.isabs(path) else Path(job.cd) / path).resolve())
     for root in writable_roots(job):
-        if any(ch in str(root) for ch in "*?["):
-            if fnmatch.fnmatch(str(p), str(root)):
+        if any(ch in root for ch in "*?["):
+            if glob_match(p, root):
                 return True
-        elif p == root or root in p.parents:
+        elif p == root or p.startswith(root.rstrip("/") + "/"):
             return True
     return False
 
@@ -98,9 +128,7 @@ def by_rules(config, job, req):
             return "deny", f"rule deny {pat}"
     if req.kind == "read":
         return "allow", "reading"
-    if req.kind == "edit" and job.mode == "read":
-        return "deny", "read-only run"
-    if req.kind == "edit" and req.paths and job.mode != "read" and all(_writable(p, job) for p in req.paths):
+    if req.kind == "edit" and req.paths and all(_writable(p, job) for p in req.paths):
         return "allow", "inside the writable folders"
     for pat in list(rules.get("allow", [])) + list(getattr(job, "allow_rules", None) or []):
         if _match(pat, req, job):
@@ -160,7 +188,11 @@ def by_host(config, job, req, run_name, echo):
 
 
 def decide(config, job, req, run_name, echo):
-    """(allow?, who decided, why) for one request, walking the chain."""
+    """(allow?, who decided, why) for one request, walking the chain. A read-only run never gets an
+    edit, whatever the chain says."""
+    if read_only(job) and req.kind == "edit" and not (req.paths and all(_writable(p, job) for p in req.paths)):
+        echo(f"DENIED (read-only run): {req.kind}: {one(req.subject(), 160)}")
+        return False, "read-only", "read-only run"
     for approver in chain_of(config, job):
         if approver == "auto" or approver == "allow":
             decision, why = "allow", approver

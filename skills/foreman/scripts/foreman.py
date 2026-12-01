@@ -127,6 +127,10 @@ def cmd_run(args):
                                                       int(config.get("default_timeout_seconds", 1800))))
     if not Path(job.cd).is_dir():
         die(f"--cd {job.cd} is not a directory")
+    if args.mode == "read" and args.writes:
+        # Read-only except some places (e.g. **/.cache/**): a writing sandbox, and every edit is checked
+        # against those places (approvals), anything else refused.
+        job.mode, job.read_only = "write", True
     if not args.quiet:
         print(f"started: {name}  (watch: foreman watch {name} · conversation: foreman show {name})",
               file=sys.stderr, flush=True)
@@ -192,9 +196,23 @@ def _notes(out, job, note):
         return
     if note:
         out.cand.notes.append(note)
-    stray = workspace.outside_scope(job, out.changed) if out.changed and job.mode != "read" else []
+    if job.mode == "read" or getattr(job, "read_only", False):
+        out.changed = [c for c in out.changed if not approval_writable(c, job)]
+        if out.changed:
+            out.cand.notes.append("READ-ONLY RUN CHANGED FILES (check them): " + ", ".join(out.changed[:20]))
+        else:
+            out.cand.notes.append("read-only: no files changed outside its writable places")
+        return
+    stray = workspace.outside_scope(job, out.changed) if out.changed else []
     if stray:
         out.cand.notes.append("WROTE OUTSIDE ITS WRITABLE FOLDERS: " + ", ".join(stray[:20]))
+
+
+def approval_writable(change_line, job):
+    from fm import approval
+    path = change_line.split(" ", 1)[-1]
+    top = workspace._git(job.cd, "rev-parse", "--show-toplevel")[1] or job.cd
+    return approval._writable(str(Path(top) / path), job)
 
 
 def cmd_patch(args):

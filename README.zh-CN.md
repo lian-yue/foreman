@@ -15,6 +15,7 @@ foreman 让编码智能体像派活给自己的 subagent 一样，把任务交�
 - **API 余额**：说一次余额，之后每次调用按 token 估算扣除，低于下限自动停用。API 只在你点名或配置里启用时才用。
 - **像 subagent 一样对话**：`send` 接着同一个对话；`show` 显示每一轮的请求、过程和回答；`watch` 实时看进度。
 - **靠规划互不影响**：写任务登记自己的可写范围（`--writes`，不给就是整个工作目录；临时目录始终可写）。范围重叠默认允许（规划已经让任务互不影响，比如两个任务都可写整个目录），只提示一句谁也在写；需要时用 `--on-conflict refuse|wait|isolate` 拒绝、排队或隔离运行：独立 git worktree / 分支或目录副本（`--isolate`），`foreman patch` 取它的改动。
+- **只读模式**：`--mode read` 用于一切不该改动东西的工作（审计、审查、调研、问答、分析、规划），各平台都真正只读；可以加 `--writes` 指定少数可写的地方（支持通配，如 `'**/.cache/**'` 表示各级目录下的 `.cache`），临时目录始终可写，其他地方的修改一律拒绝。
 - **统一审批链**：所有平台的权限请求走同一条链，审批者按你配的顺序：`rules`（规则）、`auto`（信任平台沙箱）、`allow` / `deny`、`model:<任意模型>`（让某个模型审）、`host`（派活的智能体或你本人，用 `foreman approvals / approve / deny`）。agy、Cursor 走 ACP，Claude Code 走它的 host 审批，Codex 走它的 app-server；Grok 没有可接管的接口，在自己的沙箱里运行。
 - **认得自己**：foreman 所在的平台加上它登录的那个账号就是「自己」，不分桌面版还是 CLI。请求命中自己（在 Claude Code 里说 `opus`、在 Codex 里说 `sol`）就用宿主自己的 subagent；只有同平台的另一个账号（如 `claude work`）或别的平台才通过 foreman 调用 CLI。
 - **实时输出**：任务运行时每一步（执行的命令、智能体说的话、错误）实时打印到 stderr，终端或智能体的命令面板里直接能看到。

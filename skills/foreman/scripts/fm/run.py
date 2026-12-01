@@ -235,10 +235,15 @@ def run_cli(config, job, cand, model, effort, name, prompt):
         (run_dir / "prompt.md").write_text(prompt)
         job.run_name, job.task_summary = name, prompt
         # Approvals: over ACP where the platform speaks it; elsewhere its own sandbox governs the run.
-        via_acp = approval.intercepts(config, job) and p.backend in acp.ACP_COMMAND
+        # agy has no read-only sandbox: a read-only run goes over ACP so every edit request is refused.
+        via_acp = p.backend in acp.ACP_COMMAND and (approval.intercepts(config, job)
+                                                    or (job.mode == "read" and p.backend == "agy"))
         via_host = approval.intercepts(config, job) and p.backend == "claude"
         via_codex = approval.intercepts(config, job) and p.backend == "codex"
-        if approval.intercepts(config, job) and not (via_acp or via_host or via_codex):
+        if getattr(job, "read_only", False) and not (via_acp or via_host or via_codex):
+            job.mode = "read"                      # can't check edits one by one here: fully read-only
+            cand.notes.append(f"{p.backend} can't allow only some folders: it ran fully read-only")
+        elif approval.intercepts(config, job) and not (via_acp or via_host or via_codex):
             cand.notes.append(f"{p.backend} has no approval interface foreman can answer: it ran under its own "
                               f"sandbox for mode {job.mode}")
         if via_acp:
