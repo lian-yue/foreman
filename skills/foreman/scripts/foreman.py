@@ -280,14 +280,15 @@ def cmd_status(args):
         status.drop()
     host = req_mod.host_platform()
     out = []
+    picked = set(req_mod.select(" ".join(args.who), config, providers))
     for p in providers.values():
-        if args.provider and p.name != args.provider:
+        if not any(pn == p.name for pn, _ in picked):
             continue
         if p.kind == "cli" and not p.installed():
             out.append({"provider": p.name, "installed": False})
             continue
         for name, rec in accounts.accounts(config, p):
-            if args.account and name != args.account:
+            if (p.name, name) not in picked:
                 continue
             if not rec.get("email") and p.kind == "cli":
                 rec = dict(rec, email=accounts.remember_identity(config, p, name))   # read locally, no request
@@ -389,6 +390,8 @@ def cmd_usage(args):
     if bad:
         die(f"--by takes provider, account, model, effort, conversation (got {', '.join(bad)})")
     fmt = {"hour": "%m-%d %H:00", "day": "%Y-%m-%d", "week": "%G-W%V", None: None}[args.bucket]
+    config, providers = setup()
+    picked = set(req_mod.select(" ".join(args.who), config, providers)) if args.who else None
     rows = {}
     try:
         lines = runner.USAGE_FILE.read_text().splitlines()
@@ -400,7 +403,7 @@ def cmd_usage(args):
         except ValueError:
             continue
         at = store.parse_time(u["at"])
-        if at < cut or (args.provider and u["provider"] != args.provider) or (args.account and u["account"] != args.account):
+        if at < cut or (picked is not None and (u["provider"], u["account"]) not in picked):
             continue
         key = ((at.strftime(fmt),) if fmt else ()) + tuple(str(u.get(b) or "?") for b in by)
         r = rows.setdefault(key, {"runs": 0, "in": 0, "cached": 0, "out": 0, "usd": 0.0, "billed": 0.0, "secs": 0.0})
@@ -577,9 +580,10 @@ def cmd_account(args):
             email = accounts.remember_identity(config, p, name)
             print(f"{p.name}/{name}: {email or 'the platform keeps no email locally; give it: foreman account label ' + p.name + ' ' + name + ' you@example.com'}")
             return
+        field = "email" if "@" in email else "label"
         store.update_config(lambda c: c.setdefault("accounts", {}).setdefault(p.name, {}).setdefault(name, {})
-                            .__setitem__("email", email))
-        print(f"{p.name}/{name} labelled {email}")
+                            .__setitem__(field, " ".join(args.rest[1:]) if field == "label" else email))
+        print(f"{p.name}/{name} {field}: {' '.join(args.rest[1:]) if field == 'label' else email}")
         return
     if args.action == "login":
         if p.kind == "api":
@@ -623,10 +627,28 @@ def cmd_balance(args):
 
 # ---------------------------------------------------------------- pause / clear
 
+def _targets(words):
+    """Pause / clear targets: the accounts the words select ("agy c", "gglianyue", "gemini api"), or,
+    when they select no account, the words themselves (a model family such as "carbon")."""
+    config, providers = setup()
+    families = set(req_mod.family_words(providers))
+    fams = [w for w in words if w.lower() in families]           # "carbon": a model family
+    words = [w for w in words if w.lower() not in families]
+    if not words:
+        return fams
+    hits = req_mod.select(" ".join(words), config, providers)
+    if hits and len(hits) < sum(len(accounts.accounts(config, p)) for p in providers.values()):
+        whole = {p for p, _ in hits if {a for q, a in hits if q == p} == {n for n, _ in accounts.accounts(config, providers[p])}}
+        return sorted(whole | {f"{p}/{a}" for p, a in hits if p not in whole}) + fams
+    return list(words) + fams
+
+
 def cmd_pause(args):
+    targets = _targets(args.targets)
+
     def change(st):
         marks = st.setdefault("paused", [])
-        for t in args.targets:
+        for t in targets:
             if args.undo:
                 if t in marks:
                     marks.remove(t)
@@ -638,11 +660,12 @@ def cmd_pause(args):
 
 def cmd_clear(args):
     """The user says it can be used again: lift its cooldowns and API block; it gets one try."""
-    for t in args.targets:
+    targets = _targets(args.targets)
+    for t in targets:
         status.clear_cooldowns(t)
         store.update_state(lambda st: [st.get("api_blocked", {}).pop(k) for k in list(st.get("api_blocked", {}))
                                        if k == t or k.startswith(t + "/")])
-    print("cleared: " + ", ".join(args.targets))
+    print("cleared: " + ", ".join(targets))
 
 
 # ---------------------------------------------------------------- migrate
@@ -742,8 +765,7 @@ def main():
     rs.add_argument("text", nargs="+")
     rs.set_defaults(fn=cmd_resolve)
     st = sub.add_parser("status", help="providers, accounts, quota, cooldowns, balances")
-    st.add_argument("provider", nargs="?")
-    st.add_argument("account", nargs="?")
+    st.add_argument("who", nargs="*", help="platform / account folder / account name or email, any of them, fuzzy")
     st.add_argument("--json", action="store_true")
     st.add_argument("--quota", action="store_true", help="read quota where the platform has a free probe (cached)")
     st.add_argument("--refresh", action="store_true", help="ignore the cache: check everything now")
@@ -756,8 +778,7 @@ def main():
     rf.add_argument("provider", nargs="?")
     rf.set_defaults(fn=cmd_refresh)
     us = sub.add_parser("usage", help="tokens and cost: any window, grouped and bucketed as you like")
-    us.add_argument("provider", nargs="?")
-    us.add_argument("account", nargs="?")
+    us.add_argument("who", nargs="*", help="platform / account folder / account name or email, any of them, fuzzy")
     us.add_argument("--hours", type=float, help="last N hours (default 24)")
     us.add_argument("--days", type=float, help="last N days")
     us.add_argument("--since", help="from a date/time, e.g. 2026-12-01 or 2026-12-01T08:00")

@@ -9,6 +9,9 @@ the account's label; for platforms that don't (agy), the user gives it once. A r
 account by its name, its email or part of either ("agy c", "agy gglianyue"); every account it
 matches may be used.
 """
+import fnmatch
+import re
+
 from . import status, store
 from .providers import MAIN
 
@@ -37,19 +40,46 @@ def label(name, rec):
     return f"{name} ({rec['email']})" if rec.get("email") else name
 
 
+DEFAULT_WORDS = ("main", "default", "默认", "主", "主账号", "默认账号")
+_PHRASES = ((re.compile(r"(\S+?)\s*(?:开头|打头|起头)"), "{}*"), (re.compile(r"(\S+?)\s*(?:结尾|结束)"), "*{}"),
+            (re.compile(r"(?:包含|含有)\s*(\S+)"), "*{}*"), (re.compile(r"\bstarts?\s+with\s+(\S+)", re.I), "{}*"),
+            (re.compile(r"\bends?\s+with\s+(\S+)", re.I), "*{}"), (re.compile(r"\bcontains?\s+(\S+)", re.I), "*{}*"))
+
+
+def patterns(text):
+    """Account words from free text: plain words, globs (hi*, *abcd*, *dfg) and phrases anywhere in
+    it ("hi 开头", "包含 abcd", "dfg 结尾", "starts with hi") turned into globs."""
+    out = []
+    for rx, fmt in _PHRASES:
+        for m in rx.finditer(text):
+            out.append(fmt.format(m.group(1).strip().lower()))
+        text = rx.sub(" ", text)
+    return out + [w.lower() for w in re.split(r"[\s,，;；]+", text) if w]
+
+
+def _names_of(name, rec):
+    """What an account can be called by, fuzzily: its folder name, email, the email's local part and
+    its label (a user name or any name the user gave it). The default folder also answers to
+    DEFAULT_WORDS, but only exactly."""
+    email = (rec.get("email") or "").lower()
+    names = [name.lower(), email, email.split("@")[0], (rec.get("label") or "").lower()]
+    return [n for n in names if n]
+
+
+def word_matches(word, name, rec):
+    if name == MAIN and word in DEFAULT_WORDS:          # the default folder: by these words exactly
+        return True
+    names = _names_of(name, rec)
+    if any(ch in word for ch in "*?["):
+        return any(fnmatch.fnmatch(n, word) for n in names)
+    if word in names:
+        return True
+    return len(word) >= 3 and any(word in n for n in names)          # part of a name or email
+
+
 def match(config, provider, words):
-    """The accounts a request names: a word equal to an account name or email, the email's local
-    part, or (3+ characters) contained in either. Several matches are all usable."""
-    found = []
-    for name, rec in accounts(config, provider):
-        email = (rec.get("email") or "").lower()
-        local = email.split("@")[0]
-        for w in words:
-            w = w.lower()
-            if w in (name, email, local) or (len(w) >= 3 and (w in email or (len(name) >= 3 and w in name))):
-                found.append(name)
-                break
-    return found
+    """The accounts of one provider that any of `words` names (see word_matches). All matches count."""
+    return [name for name, rec in accounts(config, provider) if any(word_matches(w.lower(), name, rec) for w in words)]
 
 
 def remember_identity(config, provider, name):

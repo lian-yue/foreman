@@ -127,6 +127,20 @@ class Requests(unittest.TestCase):
         self.assertEqual(self.parse("agy gglianyue@gmail.com")["accounts"], ["c"])
         self.assertEqual(sorted(self.parse("agy gmail.com")["accounts"]), ["c", "d"])
 
+    def test_select_by_any_of_three_fields(self):
+        sel = lambda t: request.select(t, self.config, self.providers)
+        self.assertIn(("agy", "c"), sel("agy c"))                      # platform + folder name
+        self.assertEqual(sel("gglianyue"), [("agy", "c")])             # account email only
+        self.assertEqual(sel("agy gg 开头"), [("agy", "c")])             # phrase -> glob
+        self.assertEqual(sel("*other*"), [("agy", "d")])               # glob, any platform
+        self.assertIn(("agy", "main"), sel("agy 默认"))                   # the default folder
+        self.assertNotIn(("agy", "main"), sel("agy de 开头"))             # default words match only exactly
+        self.assertEqual({p for p, _ in sel("agy")}, {"agy"})          # platform only
+
+    def test_patterns(self):
+        from fm import accounts
+        self.assertEqual(accounts.patterns("hi 开头 包含 abcd dfg 结尾 plain"), ["hi*", "*dfg", "*abcd*", "plain"])
+
     def test_api(self):
         s = self.parse("anthropic api opus 高")
         self.assertEqual((s["provider"], s["family"]), ("anthropic-api", "opus"))

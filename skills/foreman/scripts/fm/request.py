@@ -108,6 +108,11 @@ def _family_vendors(providers):
     return out
 
 
+def family_words(providers):
+    """Model family words known from the cached catalogs (neon, carbon, sol, opus...)."""
+    return [f for f in _family_vendors(providers) if f not in models.VENDOR_WORDS]
+
+
 def parse(text, config, providers):
     raw, t = text, text.lower()
     effort = None
@@ -167,7 +172,8 @@ def parse(text, config, providers):
     spec["family"] = family
 
     # Accounts: remaining words that match an account of the provider (or of exactly one provider).
-    rest = [w for w in words if w not in used and w != "api"]
+    rest = [w for w in words if w not in used and w != "api"] + \
+        [x for x in accounts.patterns(raw) if "*" in x]          # globs and "X 开头 / 包含 X / X 结尾"
     if provider and provider in providers:
         if DEFAULT_ACCOUNT_RE.search(raw):
             spec["accounts"] = [accounts.accounts(config, providers[provider])[0][0]]
@@ -186,3 +192,44 @@ def parse(text, config, providers):
         else:
             spec["self"], spec["accounts"] = True, []
     return spec
+
+
+def select(text, config, providers):
+    """Which accounts a few words name, for status / usage / pause / clear: [(provider, account)].
+    Three fields, each enough on its own and combinable: the platform (with "api" for its API),
+    the account's folder name (the unnamed default one answers to default / main / 默认 / nothing),
+    and the platform account itself (email, its local part, a user name or label; fuzzy, globs and
+    "X 开头 / 包含 X / X 结尾"). No words at all: every account."""
+    low = (text or "").lower()
+    wants_api = bool(API_RE.search(low))
+    words = re.findall(r"[^\s,，]+", low)
+    platform_words = {a: p.name for p in providers.values() if p.kind == "cli" for a in p.aliases}
+    api_names = {a: p.name for p in providers.values() if p.kind == "api" for a in p.aliases if a != "api"}
+    chosen, used = set(), set()
+    for w in words:
+        if wants_api and (w in api_names or w in models.VENDOR_WORDS):
+            vendor = models.VENDOR_WORDS.get(w)
+            chosen |= {api_names[w]} if w in api_names else {p.name for p in providers.values()
+                                                               if p.kind == "api" and p.vendor == vendor}
+            used.add(w)
+        elif not wants_api and w in platform_words:
+            chosen.add(platform_words[w])
+            used.add(w)
+        elif not wants_api and w in models.VENDOR_WORDS:
+            native = native_platform(providers, models.VENDOR_WORDS[w])
+            if native:
+                chosen.add(native)
+                used.add(w)
+    if wants_api and not chosen:
+        chosen = {p.name for p in providers.values() if p.kind == "api"}
+    rest = " ".join(w for w in re.findall(r"[^\s]+", text or "") if w.lower() not in used
+                    and not API_RE.fullmatch(w.lower()))
+    pats = accounts.patterns(rest) if rest.strip() else []
+    out = []
+    for p in providers.values():
+        if chosen and p.name not in chosen:
+            continue
+        names = accounts.match(config, p, pats) if pats else [n for n, _ in accounts.accounts(config, p)]
+        out += [(p.name, n) for n in names]
+    return out
+
