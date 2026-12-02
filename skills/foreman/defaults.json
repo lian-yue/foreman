@@ -1,5 +1,6 @@
 {
   "cache_ttl_minutes": 60,
+  "concurrency": {"accounts":8, "models":8, "subagent":8, "plan":8, "discussion":8, "review":8, "approval":8, "consult":8, "scratch":8, "supervise":8},
   "quota_estimates": {"lookback_days": 30, "min_samples": 2, "min_percent_drop": 2},
   "share_main_setup": true,
   "quota_cooldown_hours": 24,

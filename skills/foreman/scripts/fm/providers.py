@@ -23,7 +23,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import store
+from . import parallel, store
 
 REAL_HOME = Path(os.path.expanduser("~"))
 MAIN = "main"
@@ -34,7 +34,7 @@ AUTH_RE = re.compile(r"not logged in|not signed in|authentication required|unaut
 
 def run_quiet(cmd, timeout=60, env=None, stdin=subprocess.DEVNULL):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, stdin=stdin)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=parallel.timeout(timeout), env=env, stdin=stdin)
         return r.returncode, r.stdout, r.stderr
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", str(e)
@@ -180,6 +180,7 @@ def rpc_result(cmd, env, messages, want_id, timeout=30, after=None):
     response with id `want_id` (None on error or timeout). `after(result)` may return more
     messages to send before the server is stopped (e.g. closing a session). Nothing is billed:
     used only for account/session metadata."""
+    timeout = parallel.timeout(timeout)
     import tempfile
     import threading
     try:
@@ -464,7 +465,7 @@ class Claude(Provider):
             proc = subprocess.run(["claude", "-p", "--verbose", "--no-session-persistence", "--input-format", "stream-json",
                                    "--output-format", "stream-json"], input=json.dumps(request) + "\n",
                                   cwd=tempfile.gettempdir(), env=self.env(account), capture_output=True,
-                                  text=True, encoding="utf-8", errors="replace", timeout=20)
+                                  text=True, encoding="utf-8", errors="replace", timeout=parallel.timeout(20))
         except (OSError, subprocess.TimeoutExpired):
             return None
         for line in proc.stdout.splitlines():
@@ -478,7 +479,7 @@ class Claude(Provider):
             usage = reply.get("response") or {}
             limits = usage.get("rate_limits")
             if not isinstance(limits, dict):
-                return None
+                return [] if usage.get("rate_limits_available") is False else None
             rows = []
             for key, label, scope in (("five_hour","5h","all"), ("seven_day","weekly","all"),
                                       ("seven_day_opus","Opus weekly","family:opus"),
@@ -608,20 +609,23 @@ class Agy(Provider):
                 return found[-1]
         return None
 
-    def signed_in(self, account):
-        """A saved sign-in, checked locally (a probe that fails on a network blip must not mark the
-        account signed out): the token file, or the keychain item (attributes only, no secret)."""
+    def saved_login(self, account):
+        """Read local credential presence, without preparing a home or contacting the provider."""
         home = self.account_dir(account) or REAL_HOME
         if (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").is_file():
             return True
         if sys.platform != "darwin":
-            return self.quota(account) is not None
+            return None
         cmd = ["security", "find-generic-password", "-s", "gemini", "-a", "antigravity"]
         kc = home / "Library" / "Keychains" / "login.keychain-db"
-        if account != MAIN:
+        if self.account_dir(account) is not None:
             cmd.append(str(kc))
-        code, _, _ = run_quiet(cmd, timeout=10, env=self.env(account))
-        return code == 0
+        code, _, _ = run_quiet(cmd, timeout=3)
+        return True if code == 0 else False if code == 44 else None
+
+    def signed_in(self, account):
+        saved = self.saved_login(account)
+        return saved if saved is not None else self.quota(account) is not None
 
     def catalog(self, account):
         code, out, err = run_quiet(["agy", "models"], env=self.env(account))
@@ -632,7 +636,8 @@ class Agy(Provider):
 
     def quota(self, account):
         """`agy -p /usage`: one line per bucket (pool, window, percent left, reset)."""
-        code, out, _ = run_quiet(["agy", "-p", "/usage"], timeout=40, env=self.env(account))
+        home = self.account_dir(account)
+        code, out, _ = run_quiet(["agy", "-p", "/usage"], timeout=30, env=home_env(home) if home else None)
         rows = []
         for line in out.splitlines() if not code else []:
             cols = line.split("\t")

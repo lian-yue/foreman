@@ -252,6 +252,10 @@ def by_host(config, job, req, run_name, echo, hint=""):
     settings = config.get("approval") or {}
     deadline = time.time() + float(settings.get("timeout_seconds", 600))
     while time.time() < deadline:
+        roles = getattr(job, "roles", None)
+        if roles and roles.stop.is_set():
+            store.write_atomic(q / f"{rid}.json", json.dumps(dict(entry, decision="deny", reason="task ended")))
+            return "deny", "task ended"
         cur = store.read_json(q / f"{rid}.json", entry)
         if cur.get("decision") in ("allow", "deny"):
             if cur.get("always") and cur["decision"] == "allow":

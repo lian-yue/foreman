@@ -5,17 +5,22 @@ import json
 import sys
 from pathlib import Path
 
-from . import activity, audit, hostbridge, native, panel, readable, roles, store, supervise, workflow
+from . import activity, audit, hostbridge, native, panel, parallel, readable, roles, store, supervise, workflow
 from .providers import all_providers
 
 
 def register(sub):
+    settings = sub.add_parser("concurrency", help="show or change limits for the current host agent or a named task")
+    settings.add_argument("values", nargs="*", metavar="TYPE=N")
+    settings.add_argument("--agent", help="scope to this named Foreman task")
+    settings.set_defaults(fn=concurrency_command)
     for name, description in (("discuss", "reach agreement on a proposal"), ("plan", "plan a task without executing it"),
                               ("review", "score a decision against the applicable rules"),
                               ("do", "plan, execute and review the stages of one task")):
         cmd = sub.add_parser(name, help=description)
         cmd.add_argument("prompt", nargs="*")
         cmd.add_argument("--name", help="name this conversation for show, watch and native dispatch")
+        cmd.add_argument("--understanding", help="the host's public interpretation, constraints and next action")
         cmd.add_argument("-f", "--prompt-file")
         cmd.add_argument("-C", "--cd", default=".")
         cmd.add_argument("--context", action="append", help="additional context file")
@@ -51,6 +56,12 @@ def register(sub):
     cmd = sub.add_parser("supervise", help="attach supervision to a running conversation")
     cmd.add_argument("name")
     cmd.set_defaults(fn=attach)
+
+
+def concurrency_command(args):
+    config = store.load_config()
+    parallel.set_limits(config, args.values, args.agent)
+    print(json.dumps(parallel.limits(config, args.agent), ensure_ascii=False))
 
 
 def questions(args):
@@ -116,10 +127,14 @@ def capability(args):
         if job.run_name in sessions:
             raise ValueError(f"conversation {job.run_name} already exists; choose another name")
         sessions[job.run_name] = {"kind":args.cmd, "cd":cd, "objective":task, "fixed_context":job.fixed_context,
-                                  "last":store.stamp(store.now()), "turns":0, "native_claim_seconds":native_wait}
+                                  "last":store.stamp(store.now()), "turns":0, "native_claim_seconds":native_wait, "host_scope":parallel.host()}
+    parallel.overrides(config, args.concurrency)
     store.update_json(store.SESSIONS_FILE, register_task)
+    parallel.set_limits(config, args.concurrency, job.run_name)
     with activity.live(job.run_name, config["display"]["live_dialogue"]), roles.lifetime(job):
         report("Task", task)
+        if args.understanding:
+            report("Understanding and next action", args.understanding)
         print(f"foreman watch {job.run_name} --dialogue -f", file=sys.stderr, flush=True)
         if args.cmd == "review":
             verdict = panel.review(config, providers, job, args.purpose, task)

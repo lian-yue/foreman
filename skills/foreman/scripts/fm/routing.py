@@ -79,7 +79,7 @@ def paused(state, cand):
     return bool(marks & keys)
 
 
-def unavailable(config, state, cand, model_id=None):
+def unavailable(config, state, cand, model_id=None, *, snapshot=None):
     """Why this candidate can't take a task now, or None. Makes no request unless a cooldown is
     due for its check and the platform has a free quota probe."""
     p = cand.provider
@@ -97,11 +97,13 @@ def unavailable(config, state, cand, model_id=None):
         bal = apis.balance(state, p.name, cand.account)
         if bal and bal[2] < float(config.get("budget_reserve_usd", 5)):
             return f"estimated balance ${bal[2]:.2f} below the reserve"
-    elif not signed_in(config, cand):
+    elif snapshot is not None and snapshot.get("login|" + cand.key, {}).get("value") is None:
+        return "login unknown"
+    elif not (signed_in(config, cand) if snapshot is None else snapshot["login|" + cand.key]["value"]):
         return "not signed in"
     scopes = p.quota_scopes(model_id) if model_id else ["all"]
-    live = [(sc, v, due) for sc, v, due in status.cooldowns(cand.key) if sc in scopes]
-    if any(due for _, _, due in live) and getattr(p, "free_probe", False):
+    live = [(sc, v, due) for sc, v, due in status.cooldowns(cand.key, snapshot) if sc in scopes]
+    if snapshot is None and any(due for _, _, due in live) and getattr(p, "free_probe", False):
         check_quota(config, cand)                  # one probe; it lifts or renews every scope
         live = [(sc, v, due) for sc, v, due in status.cooldowns(cand.key) if sc in scopes]
     for scope, value, due in live:
@@ -125,7 +127,8 @@ def check_quota(config, cand):
     rule, and turn empty buckets into cooldowns / lift cooldowns whose bucket came back."""
     rows = cand.provider.quota(cand.account)
     if not rows:
-        status.put(f"quota|{cand.key}", [], config)
+        if rows is not None:
+            status.put(f"quota|{cand.key}", [], config)
         return None
     from . import forecast
     forecast.observe(config, cand, rows)

@@ -182,6 +182,14 @@ foreman account add agy d;  foreman account order agy c,main;  foreman pause agy
 
 ## 独立能力和自动编排
 
+### 并发与批量查询
+
+宿主在动手前先说明自己理解的目标、关键条件和下一步，用 `--understanding` 把摘要同步到实时对话。自动规划在执行前报告对任务的理解和选择依据。规划可把独立、只读或写入范围互不重叠的工作放入同一并发组，收齐实际结果后才启动依赖它们的下一阶段。
+
+账号、模型发现、子任务、规划、讨论、评审、审批、答疑、目录审计和监督各自的默认并发上限都是 8。用 `foreman concurrency` 查看当前值，`foreman concurrency subagent=16` 只改变当前宿主会话后续任务的上限。`foreman send NAME --concurrency approval=16` 只作用于这个任务及其后代。独立 CLI 可用 `FOREMAN_AGENT_SCOPE` 标识会话。显式要保存默认值时才用 `foreman config concurrency.subagent 16`。人数门槛和并发上限分别生效。
+
+`account list` 和 `status` 默认读本地记录。`status --quota` 批量补查缺失或过期的额度，`status --refresh` 强制并发刷新选中的账号。账号探测共用 30 秒时间预算。
+
 ### 套餐、窗口与剩余 token
 
 运行 `foreman status --quota` 或 `foreman status --quota --json` 查看各账号实际报告的额度窗口。Codex 查询 app-server，旧版可回读带日期的本地快照；Claude Code 使用支持的 `get_usage` 控制接口；Antigravity 读取 `/usage`。接口未报告的窗口保持为空。API 账号可用 `foreman account plan openai-api main "月度点数包"` 标记套餐，用 `foreman balance openai-api 50` 录入余额。

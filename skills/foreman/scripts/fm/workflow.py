@@ -1,7 +1,9 @@
 """Optional staged execution using the same planning, discussion, dispatch and review capabilities."""
+import copy
 import json
+from pathlib import Path
 
-from . import audit, panel, readable, reply_json, roles
+from . import audit, panel, parallel, readable, reply_json, roles
 
 
 def plan(config, providers, job, task, draft=None):
@@ -10,7 +12,11 @@ def plan(config, providers, job, task, draft=None):
                f"and up to {maximum} milestones. Use fewer where sufficient. A milestone describes an outcome, "
                "not its implementation. Defer design details and executor choice until that milestone. "
                'Return JSON {"basis":"decisions and applicable standards","milestones":["outcome", ...]}. For a fully specified step you may use {"outcome":"...", "settled_by":"existing rule or user decision"} instead. '
-               "Compare alternatives, including ones members propose.\n\n" + task)
+               'Group independent outcomes as {"parallel":[{"outcome":"...", "writes":[], "settled_by":null}, ...]}. '
+               "Empty writes means read-only; name disjoint relative write scopes for independent edits. "
+               "Keep branches with data dependencies in separate ordered stages. "
+               "Begin the basis with your own brief interpretation of the requested outcome, its material constraints "
+               "and how the team will proceed. Compare alternatives where a choice matters.\n\n" + task)
     return panel.discuss(config, providers, job, "plan", request, draft=draft, proposal_schema="roadmap",
                          validate=lambda value: roadmap(value, maximum))
 
@@ -28,12 +34,28 @@ def roadmap_fields(obj, maximum):
     items = obj.get("milestones")
     if not isinstance(items, list) or not 1 <= len(items) <= maximum:
         raise ValueError("plan needs one to max_stages milestone outcomes")
+    count = 0
     for item in items:
+        if isinstance(item, dict) and "parallel" in item:
+            branches = item["parallel"]
+            if not isinstance(branches, list) or not branches:
+                raise ValueError("a parallel group needs independent branches")
+            for branch in branches:
+                if (not isinstance(branch, dict) or not isinstance(branch.get("outcome"), str) or not branch["outcome"].strip()
+                        or not isinstance(branch.get("writes"), list)
+                        or not all(isinstance(p, str) and p and not any(ch in p for ch in "*?[") for p in branch["writes"])
+                        or branch.get("settled_by") is not None and not isinstance(branch["settled_by"], str)):
+                    raise ValueError("a parallel branch needs an outcome and explicit literal write scopes")
+            count += len(branches)
+            continue
+        count += 1
         if isinstance(item, str) and item.strip():
             continue
         if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip()
                                                   for k in ("outcome", "settled_by")):
             raise ValueError("each milestone needs an outcome and, for direct execution, a settled basis")
+    if count > maximum:
+        raise ValueError("parallel branches count toward max_stages")
     return obj["basis"], items
 
 
@@ -71,7 +93,6 @@ def stage_fields(obj, options):
 
 
 def execute(config, providers, job, task, tier, mode, announce):
-    from .run import unique_name
     preferences = config["workflow"]
     if int(preferences["max_revisions"]) < 0 or int(preferences["max_stages"]) < 1:
         raise ValueError("workflow needs max_stages >= 1 and max_revisions >= 0")
@@ -80,68 +101,106 @@ def execute(config, providers, job, task, tier, mode, announce):
     if proposal["status"] not in panel.ACCEPTED:
         raise ValueError("planning stopped: " + proposal["status"])
     basis, milestones = roadmap(proposal["draft"], preferences["max_stages"])
-    announce("Decisions and standards (" + proposal["status"] + ")", basis)
+    announce("Understanding, approach and standards (" + proposal["status"] + ")", basis)
     job.fixed_context = dict(roles.fixed_context(job), rules=[*roles.fixed_context(job).get("rules", ()),
                              "Agreed framework within the owner's original request:\n" + basis])
     history = ["Original task:\n" + task, "Agreed framework and constraints:\n" + basis]
     outputs = []
     for number, item in enumerate(milestones, 1):
-        job.role_scope = f"stage-{number}"
-        milestone = item if isinstance(item, str) else item["outcome"]
-        announce(f"Stage {number}", milestone)
-        direct = isinstance(item, dict) and preferences["direct_settled"]
-        if direct:
-            stage = {"task": milestone, "basis": item["settled_by"], "mode": mode, "executor": "default"}
-        else:
-            stage = stage_design(config, providers, job, milestone, history, mode, tier)
-        announce("Selected approach and executor", stage["basis"] + " · " + stage["executor"])
-        history.append("Stage decision:\n" + json.dumps(stage, ensure_ascii=False))
-        work = stage["task"]
-        stage_mode = "read" if mode == "read" else stage["mode"]
-        audit.record(job, "stage", milestone, {"decision": True}, source="workflow",
-                     outcome="direct" if direct else "discussed", basis=stage["basis"],
-                     evidence={"stage": number, "mode": stage_mode, "executor": stage["executor"]})
-        for attempt in range(1 + int(preferences["max_revisions"])):
-            name = unique_name("stage")
-            args = ["run", "--name", name, "-C", job.cd, "--mode", stage_mode, "--quiet",
-                    "--timeout", str(job.timeout), "--context-input", "--consult", preferences["consult"]]
-            if stage["executor"] == "default":
-                args += ["--tier", tier]
-            else:
-                words = preferences["executors"][stage["executor"]]
-                args += ["--use", words]
-                if "api" in words.lower().split():
-                    args.append("--user-asked")
-            message = json.dumps({"context": roles.fixed_context(job), "history": history, "request": work}, ensure_ascii=False)
-            code, out, err = roles.invoke(args, message, job.timeout + 15, job.roles.stop, live=True, parent=job.run_name)
-            while code == 9:
-                if not any(c.strip().split(":")[0] in ("host", "self") for c in preferences["consult"].split(",")):
-                    raise ValueError(f"stage {number}: consultation could not resolve: {out}")
-                from . import hostbridge
-                answer = hostbridge.ask(job, "Answer the stage worker's question:\n" + out, history, job.timeout)
-                if not answer:
-                    raise ValueError(f"stage {number} awaits an answer in {name}")
-                code, out, err = roles.invoke(["send", name, "--quiet", "--timeout", str(job.timeout)],
-                                              answer, job.timeout + 15, job.roles.stop, live=True, parent=job.run_name)
-            if code:
-                raise ValueError(f"stage {number} stopped in {name} (exit {code}): {err or out}")
-            history.append(f"Stage {number} result:\n{out}")
-            announce(f"Stage {number} result", out)
-            if not preferences["review"]:
-                break
-            question = ("Does the actual result satisfy the task and agreed constraints? Inspect evidence as needed. "
-                        "Give reasons and any corrections.\n" + milestone + "\nBasis: " + stage["basis"] +
-                        "\nRequested work: " + work + "\nReported result:\n" + out)
-            if number == len(milestones):
-                question += ("\nThis is the last milestone. Also check the original request as a whole, "
-                             "including its deliverables and exclusions. Ask for earlier results if needed.")
-            verdict = panel.review(config, providers, job, "work", question, history=history)
-            audit.record(job, "work", work, verdict, source="review")
-            announce("Read-only review", json.dumps(verdict, ensure_ascii=False))
-            if verdict["decision"] is True:
-                break
-            if verdict["decision"] is None or attempt == preferences["max_revisions"]:
-                raise ValueError(f"stage {number} has no passing review")
-            work = stage["task"] + "\nAddress this review:\n" + json.dumps(verdict["votes"], ensure_ascii=False)
-        outputs.append({"milestone": milestone, "basis": stage["basis"], "conversation": name, "result": out})
+        final = number == len(milestones)
+        if not isinstance(item, dict) or "parallel" not in item:
+            outputs.append(run_stage(config, providers, copy.copy(job), item, history, mode, tier, number, final, [], announce))
+            continue
+        branches = item["parallel"]
+        ownership = []
+        for branch in branches:
+            roots = [Path(job.cd, p).resolve() for p in branch["writes"]] if mode == "write" else []
+            if any(not p.is_relative_to(Path(job.cd)) or p == Path(job.cd) for p in roots):
+                raise ValueError("parallel writes must stay in a declared subpath of the task")
+            if any(a.is_relative_to(b) or b.is_relative_to(a) for a in roots for b in ownership):
+                raise ValueError("parallel branches have overlapping write scopes")
+            ownership.extend(roots)
+        def execute_branch(pair):
+            index, branch = pair
+            local_history = list(history)
+            branch_mode = "write" if mode == "write" and branch["writes"] else "read"
+            result = run_stage(config, providers, copy.copy(job), branch, local_history, branch_mode, tier,
+                               f"{number}.{index}", False, branch["writes"] if branch_mode == "write" else [], announce)
+            return result, local_history[len(history):]
+        finished = parallel.batch(enumerate(branches, 1), execute_branch, parallel.limits(config, job.run_name)["subagent"])
+        for result, additions in finished:
+            outputs.append(result)
+            history.extend(additions)
+        if final and preferences["review"]:
+            verdict = panel.review(config, providers, job, "work", "Do the combined results satisfy the owner's full request?\n" +
+                                   "\n".join(r["result"] for r, _ in finished), history=history)
+            audit.record(job, "work", task, verdict, source="combined review")
+            announce("Combined review", json.dumps(verdict, ensure_ascii=False))
+            if verdict["decision"] is not True:
+                raise ValueError("parallel results have no passing combined review")
     return {"task": task, "basis": basis, "results": outputs}
+
+
+def run_stage(config, providers, job, item, history, mode, tier, number, final, writes, announce):
+    from .run import unique_name
+    preferences = config["workflow"]
+    job.role_scope = f"stage-{number}"
+    milestone = item if isinstance(item, str) else item["outcome"]
+    announce(f"Stage {number}", milestone)
+    direct = isinstance(item, dict) and item.get("settled_by") and preferences["direct_settled"]
+    if direct:
+        stage = {"task": milestone, "basis": item["settled_by"], "mode": mode, "executor": "default"}
+    else:
+        stage = stage_design(config, providers, job, milestone, history, mode, tier)
+    announce("Selected approach and executor", stage["basis"] + " · " + stage["executor"])
+    history.append("Stage decision:\n" + json.dumps(stage, ensure_ascii=False))
+    work = stage["task"]
+    stage_mode = "read" if mode == "read" else stage["mode"]
+    audit.record(job, "stage", milestone, {"decision": True}, source="workflow",
+                 outcome="direct" if direct else "discussed", basis=stage["basis"],
+                 evidence={"stage": number, "mode": stage_mode, "executor": stage["executor"]})
+    for attempt in range(1 + int(preferences["max_revisions"])):
+        name = unique_name("stage")
+        args = ["run", "--name", name, "-C", job.cd, "--mode", stage_mode, "--quiet",
+                "--timeout", str(job.timeout), "--context-input", "--consult", preferences["consult"]]
+        for path in writes:
+            args += ["--writes", path]
+        if stage["executor"] == "default":
+            args += ["--tier", tier]
+        else:
+            words = preferences["executors"][stage["executor"]]
+            args += ["--use", words]
+            if "api" in words.lower().split():
+                args.append("--user-asked")
+        message = json.dumps({"context": roles.fixed_context(job), "history": history, "request": work}, ensure_ascii=False)
+        code, out, err = roles.invoke(args, message, job.timeout + 15, job.roles.stop, live=True, parent=job.run_name)
+        while code == 9:
+            if not any(c.strip().split(":")[0] in ("host", "self") for c in preferences["consult"].split(",")):
+                raise ValueError(f"stage {number}: consultation could not resolve: {out}")
+            from . import hostbridge
+            answer = hostbridge.ask(job, "Answer the stage worker's question:\n" + out, history, job.timeout)
+            if not answer:
+                raise ValueError(f"stage {number} awaits an answer in {name}")
+            code, out, err = roles.invoke(["send", name, "--quiet", "--timeout", str(job.timeout)],
+                                          answer, job.timeout + 15, job.roles.stop, live=True, parent=job.run_name)
+        if code:
+            raise ValueError(f"stage {number} stopped in {name} (exit {code}): {err or out}")
+        history.append(f"Stage {number} result:\n{out}")
+        announce(f"Stage {number} result", out)
+        if not preferences["review"]:
+            break
+        question = ("Does the actual result satisfy the task and agreed constraints? Inspect evidence as needed. "
+                    "Give reasons and any corrections.\n" + milestone + "\nBasis: " + stage["basis"] +
+                    "\nRequested work: " + work + "\nReported result:\n" + out)
+        if final:
+            question += ("\nThis is the last milestone. Also check the original request as a whole, "
+                         "including its deliverables and exclusions. Ask for earlier results if needed.")
+        verdict = panel.review(config, providers, job, "work", question, history=history)
+        audit.record(job, "work", work, verdict, source="review")
+        announce("Read-only review", json.dumps(verdict, ensure_ascii=False))
+        if verdict["decision"] is True:
+            break
+        if verdict["decision"] is None or attempt == preferences["max_revisions"]:
+            raise ValueError(f"stage {number} has no passing review")
+        work = stage["task"] + "\nAddress this review:\n" + json.dumps(verdict["votes"], ensure_ascii=False)
+    return {"milestone": milestone, "basis": stage["basis"], "conversation": name, "result": out}

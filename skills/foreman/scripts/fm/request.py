@@ -14,7 +14,7 @@ Rules:
 import os
 import re
 
-from . import accounts, models
+from . import accounts, models, parallel
 from .providers import MAIN
 
 # English effort words only as whole words (an account "highland" or "max2" is not an effort).
@@ -106,13 +106,16 @@ def _family_vendors(providers):
     """{family word: {vendor}} from the cached catalogs (stale is fine for reading words)."""
     out = {}
     from .catalog import cached_ids, catalog
-    for p in providers.values():
+    config = _config_for(providers)
+    def get_ids(p):
         ids = cached_ids(p)
-        if not ids and (p.kind == "api" or p.installed()):
+        if not ids and p.enabled and (p.kind == "api" or p.installed()):
             try:                                   # no list cached yet: read one (cached for the TTL)
-                ids = catalog(_config_for(providers), p)
+                ids = catalog(config, p)
             except (RuntimeError, ValueError, OSError):
                 ids = []
+        return p, ids
+    for p, ids in parallel.batch(providers.values(), get_ids, parallel.limits(config)["models"]):
         for mid in ids:
             for fam in models.families_of(mid):
                 out.setdefault(fam, set()).add(models.vendor_of(mid, p.vendor))

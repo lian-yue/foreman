@@ -81,7 +81,7 @@ class Conversations:
         self.pending = 0
         self.stop = threading.Event()
 
-    def ask(self, config, job, role, words, request, history=(), timeout=180, cancel=None, reuse=True, seat=None, schema=None):
+    def ask(self, config, job, role, words, request, history=(), timeout=180, cancel=None, reuse=True, seat=None, schema=None, kind=None):
         from .run import unique_name
         key = getattr(job, "role_scope", None), role, words, schema
         with self.lock:
@@ -116,7 +116,7 @@ class Conversations:
                         args += ["--model-version", seat.version]
                 if "api" in words.lower().split():
                     args += ["--oneshot", "--user-asked"]
-                message = json.dumps({"context": fixed, "request": request, "history": history}, ensure_ascii=False)
+                message = json.dumps({"context": fixed, "request": request, "history": history, "concurrency_kind":kind}, ensure_ascii=False)
                 used = readable.size(readable.render(config, fixed, history, request))
             activity.publish(job.run_name, "Member", f"{role}: {words} ({name})")
             rc, out, error = invoke(args, message, timeout + 15, cancel or self.stop, parent=job.run_name)
@@ -143,7 +143,7 @@ def lifetime(job):
         job.roles.stop.set()
 
 
-def ask(config, job, role, words, request, history=None, timeout=180, cancel=None, reuse=True, seat=None, schema=None):
+def ask(config, job, role, words, request, history=None, timeout=180, cancel=None, reuse=True, seat=None, schema=None, kind=None):
     if history is None:
         history = readable.history(job, config["context"]["max_messages"])
-    return job.roles.ask(config, job, role, words, request, history, timeout, cancel, reuse, seat, schema)
+    return job.roles.ask(config, job, role, words, request, history, timeout, cancel, reuse, seat, schema, kind)

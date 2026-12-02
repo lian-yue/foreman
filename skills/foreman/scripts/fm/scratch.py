@@ -113,14 +113,15 @@ def known(config, job, dirs):
 
 def classify(config, job, directories):
     """Batch unresolved directories under the project or home; use actual bounded directory evidence."""
-    from . import panel, readable, roles
+    from . import panel, parallel, readable, roles
     from .providers import all_providers
     settings = config["scratch"]
     budget = min(config["context"]["max_tokens"], config["reviews"]["scratch"].get("max_tokens", config["context"]["max_tokens"]))
     room = budget - readable.size(readable.render(config, roles.fixed_context(job), [], "")) - 512
     providers = all_providers(config)
-    ids, questions = {}, {}
-    def flush():
+    ids, questions, batches = {}, {}, []
+    def decide_batch(group):
+        ids, questions = group
         policy = policy_key(config, job)
         batch = panel.review_batch(config, providers, job, "scratch", questions)
         for key, result in batch.items():
@@ -132,8 +133,7 @@ def classify(config, job, directories):
                 expires = store.stamp(status.expiry(cache))
             audit.record(job, "scratch", str(directory), result, source="directory structure and documentation",
                          key=audit.fingerprint(["scratch", str(directory)]), expires=expires, evidence=evidence_summary)
-        ids.clear()
-        questions.clear()
+
     for d in dict.fromkeys(directories):
         if not d.is_dir() or not (d.is_relative_to(Path(job.cd).resolve()) or d.is_relative_to(Path.home().resolve())):
             continue
@@ -144,12 +144,14 @@ def classify(config, job, directories):
         evidence = f"Is {d} exclusively disposable cache or temporary storage? Directory evidence:\n" + material
         if questions and (len(questions) >= settings["max_batch"] or
                           sum(readable.size(v) for v in questions.values()) + readable.size(evidence) > room):
-            flush()
+            batches.append((ids, questions))
+            ids, questions = {}, {}
         if readable.size(evidence) <= room:
             key = str(len(ids) + 1)
             ids[key], questions[key] = (d, evidence_summary), evidence
     if questions:
-        flush()
+        batches.append((ids, questions))
+    parallel.batch(batches, decide_batch, parallel.limits(config, job.run_name)["scratch"])
 
 
 def permits_all(config, job, paths, allow_review=False):

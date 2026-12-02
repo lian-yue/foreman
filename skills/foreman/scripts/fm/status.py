@@ -32,6 +32,11 @@ def _load():
     return store.read_json(store.CACHE_FILE, {})
 
 
+def snapshot():
+    """One local view for an entire account listing, including stale measurements."""
+    return _load()
+
+
 def get(key, include_stale=False):
     """The cached value, or None once it has expired (with include_stale: (value, fresh?))."""
     entry = _load().get(key)
@@ -93,10 +98,10 @@ def set_cooldown(config, target_key, scope, until, reason):
     store.update_json(store.CACHE_FILE, lambda c: c.__setitem__(key, entry))
 
 
-def cooldowns(target_key):
+def cooldowns(target_key, snapshot=None):
     """[(scope, value, due_for_check)] for one account of a provider, live ones only."""
     out = []
-    for key, entry in _load().items():
+    for key, entry in (_load() if snapshot is None else snapshot).items():
         if not key.startswith(f"cooldown|{target_key}|"):
             continue
         value = entry["value"]

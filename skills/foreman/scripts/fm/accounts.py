@@ -100,13 +100,14 @@ def remember_identity(config, provider, name):
     return email
 
 
-def duplicates(config, provider):
+def duplicates(config, provider, snapshot=None):
     """Accounts that look like the same sign-in: same email, or (agy, no email) every quota bucket
     resetting at the same minute. [(a, b, why)]"""
     out, seen = [], {}
     for name, rec in accounts(config, provider):
         email = (rec.get("email") or "").lower()
-        quota = status.get(f"quota|{provider.name}/{name}")
+        key = f"quota|{provider.name}/{name}"
+        quota = status.get(key) if snapshot is None else snapshot.get(key, {}).get("value")
         marks = tuple(sorted((q["label"], q["reset"][:16]) for q in quota or [] if q.get("reset")))
         for other, (o_email, o_marks) in seen.items():
             if email and email == o_email:
