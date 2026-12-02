@@ -5,7 +5,7 @@ Rules:
     agy, "grok" -> grok. A model another platform serves needs the platform: "cursor grok",
     "agy opus". A vendor word works like its platform ("gemini opus" = agy opus).
   - "api" means that vendor's API: "openai api", "anthropic api opus 高", "gemini api carbon".
-  - Accounts by name or email, fuzzy: "agy c", "agy gglianyue". All matches are usable.
+  - Accounts by name or email, fuzzy: "agy c", "agy alex.smith". All matches are usable.
   - Self: when the request names the platform this tool is running inside ("claude opus" while in
     Claude Code, "sol" while in Codex), or says "own subagent / 自己", the caller uses its own
     subagent; foreman never starts its own host. Only the platform counts: "cursor opus" in Claude

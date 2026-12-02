@@ -6,7 +6,7 @@ account is the default. Equal priorities share work (balanced per task).
 
 The email is read from the platform when it keeps it locally (codex, claude, cursor) and stored as
 the account's label; for platforms that don't (agy), the user gives it once. A request can name an
-account by its name, its email or part of either ("agy c", "agy gglianyue"); every account it
+account by its name, its email or part of either ("agy c", "agy alex.smith"); every account it
 matches may be used.
 """
 import difflib

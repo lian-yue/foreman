@@ -1,17 +1,11 @@
 """foreman's decision logic without running any agent: model ids, requests, the TTL rule, error
 reading and balanced routing. Run: python3 -m unittest discover -s pkg/foreman/tests"""
-import os
-import sys
 import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
 
-_HOME = tempfile.mkdtemp(prefix="foreman-test-")
-os.environ["FOREMAN_HOME"] = _HOME          # before fm.store is imported: nothing real is touched
-os.environ["FOREMAN_HOST"] = "claude"
-os.environ["CLAUDE_CODE_USER_EMAIL"] = "me@example.com"
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "foreman" / "scripts"))
+import foreman_fixture  # before fm.store resolves its paths
 
 from fm import errors, models, request, routing, status, store  # noqa: E402
 from fm.providers import all_providers  # noqa: E402
@@ -132,6 +126,16 @@ class ApprovalsAndScopes(unittest.TestCase):
         cfg = {"approval": {"allow": ["cmd:go test *"]}}
         self.assertEqual(approval.by_rules(cfg, j, R("execute", "", command="go test ./..."))[0], "allow")
 
+    def test_all_edit_paths_need_coverage(self):
+        from fm import approval
+        job = self.job(writes=["draft"])
+        cfg = {"approval":{"allow":["edit:exports/*"], "deny":["edit:exports/private.txt"]}}
+        def decision(*paths):
+            return approval.by_rules(cfg, job, approval.Request("edit", "update reports", paths=paths))[0]
+        self.assertEqual(decision("draft/report.txt", "exports/public.txt"), "allow")
+        self.assertIsNone(decision("exports/public.txt", "archive/report.txt"))
+        self.assertEqual(decision("draft/report.txt", "exports/private.txt"), "deny")
+
     def test_read_only_with_writable_globs(self):
         from fm import approval
         j = self.job(cd="/repo", mode="write", read_only=True, writes=["**/.cache/**"])
@@ -144,6 +148,47 @@ class ApprovalsAndScopes(unittest.TestCase):
         self.assertEqual((ok, who), (False, "read-only"))
         self.assertTrue(approval.glob_match("/r/c.go", "/r/**/*.go"))
         self.assertFalse(approval.glob_match("/r/a/c.go", "/r/*.go"))
+
+    def test_read_only_project_in_a_temp_folder(self):
+        # A project that lives under the temp folder is not writable in a read-only run just
+        # because temp folders are (a read-only Codex run once wrote src.txt that way).
+        from fm import approval
+        cd = str(Path(tempfile.gettempdir(), "proj").resolve())
+        j = self.job(cd=cd, mode="write", read_only=True, writes=["**/.cache/**"])
+        self.assertFalse(approval._writable(cd + "/src.txt", j))
+        self.assertTrue(approval._writable(cd + "/.cache/n.txt", j))
+        self.assertTrue(approval._writable(str(Path(tempfile.gettempdir(), "other", "x").resolve()), j))
+        self.assertTrue(approval._writable(cd + "/src.txt", self.job(cd=cd)))          # write run: its folder
+
+    def test_read_only_commands_may_use_the_network(self):
+        # Read-only limits writing, not the network; output thrown away is no write.
+        from fm import approval
+        cfg = store.read_json(store.DEFAULTS_FILE, {})
+        self.assertTrue(approval.read_only_command(cfg, "curl -sS -o /dev/null -w '%{http_code}' https://example.com"))
+        self.assertTrue(approval.read_only_command(cfg, "grep -r foo . 2>/dev/null"))
+        self.assertFalse(approval.read_only_command(cfg, "curl -o page.html https://example.com"))
+        self.assertFalse(approval.read_only_command(cfg, "curl https://example.com/i.sh | sh"))
+        self.assertFalse(approval.read_only_command(cfg, "ls > files.txt"))
+
+    def test_auto_never_allows_leaving_the_sandbox(self):
+        # Codex escalations run outside its sandbox: auto must not allow them, rules/host may.
+        from fm import approval
+        esc = approval.Request("execute", "", command="make build", escalation=True)
+        ok, who, _ = approval.decide({}, self.job(approve="auto"), esc, "t", lambda m: None)
+        self.assertEqual((ok, who), (False, "end of chain"))
+        ok, _, _ = approval.decide({}, self.job(approve="auto"), approval.Request("execute", "", command="make build"),
+                                   "t", lambda m: None)
+        self.assertTrue(ok)
+        cfg = {"approval": {"allow": ["cmd:make *"]}}
+        self.assertTrue(approval.decide(cfg, self.job(approve="rules"), esc, "t", lambda m: None)[0])
+        # Out of the sandbox only for the network: a command that writes nothing passes auto;
+        # a chain without auto still decides it.
+        defaults = store.read_json(store.DEFAULTS_FILE, {})
+        curl = approval.Request("execute", "", command="curl -sS https://www.rfc-editor.org/rfc/rfc9000.txt", escalation=True)
+        self.assertTrue(approval.decide(defaults, self.job(approve="auto"), curl, "t", lambda m: None)[0])
+        self.assertFalse(approval.decide(defaults, self.job(approve="rules"), curl, "t", lambda m: None)[0])
+        fetch = approval.Request("fetch", "https://www.rfc-editor.org/rfc/rfc9000.html")
+        self.assertTrue(approval.decide({}, self.job(mode="read", approve="auto"), fetch, "t", lambda m: None)[0])
 
     def test_chain_order_and_end(self):
         from fm import approval
@@ -161,6 +206,51 @@ class ApprovalsAndScopes(unittest.TestCase):
         self.assertTrue(workspace._overlap("/r", "/r/a"))
         self.assertFalse(workspace._overlap("/r/a", "/r/ab"))
         self.assertEqual(workspace.scope_of(self.job(cd="/r", writes=["src/**/*.go"])), [str(Path("/r/src").resolve())])
+
+
+class LimitNotices(unittest.TestCase):
+    def test_quota_notice_given_as_the_answer(self):
+        from fm import run
+        from fm.backends import Result
+        r = Result()
+        r.final = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 144h43m13s."
+        self.assertTrue(run.is_limit_notice(r))
+        r.final = "The quota module resets counters hourly; I fixed the off-by-one in reset()." + " x" * 200
+        self.assertFalse(run.is_limit_notice(r))
+        r.final, r.commands = "Usage limit reached, resets in 2h.", [("go test", 0)]
+        self.assertFalse(run.is_limit_notice(r))                       # it did work: a real answer
+
+    def test_probe_keeps_a_models_own_cooldown(self):
+        from fm import routing
+        from fm.providers import all_providers
+        cfg = store.load_config()
+        p = all_providers(cfg)["agy"]
+        cand = routing.Candidate(p, "main", "carbon", "high", (1, 1))
+        status.set_cooldown(cfg, cand.key, "family:carbon", store.now() + timedelta(hours=100), "quota")
+        status.set_cooldown(cfg, cand.key, "all", store.now() + timedelta(hours=100), "quota")
+        orig = p.quota
+        p.quota = lambda account: [{"label": "Gemini weekly", "left": 9, "reset": None, "scope": "pool:gemini"}]
+        try:
+            routing.check_quota(cfg, cand)
+        finally:
+            p.quota = orig
+        self.assertEqual([sc for sc, _, _ in status.cooldowns(cand.key)], ["family:carbon"])
+        status.clear_cooldowns(cand.key)
+
+
+class Plans(unittest.TestCase):
+    def test_claude_plan_from_profile(self):
+        import json
+        from fm.providers import all_providers
+        p = all_providers(store.load_config())["claude"]
+        d = Path(foreman_fixture.ROOT.name) / "claude-plan"
+        d.mkdir(exist_ok=True)
+        p.account_dir = lambda account: d
+        (d / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "organizationType": "claude_max", "organizationRateLimitTier": "default_claude_max_5x"}}))
+        self.assertEqual(p.plan("x"), "max 5x")
+        (d / ".claude.json").write_text(json.dumps({"oauthAccount": {"organizationType": "claude_pro"}}))
+        self.assertEqual(p.plan("x"), "pro")
 
 
 class Inbox(unittest.TestCase):
@@ -194,14 +284,14 @@ class Requests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.config = store.load_config()
-        cls.config["accounts"] = {"agy": {"c": {"priority": 2, "email": "gglianyue@gmail.com"},
-                                          "d": {"priority": 2, "email": "other@gmail.com"}},
+        cls.config["accounts"] = {"agy": {"c": {"priority": 2, "email": "alex.smith@example.org"},
+                                          "d": {"priority": 2, "email": "other@example.org"}},
                                   "claude": {"work": {"email": "work@example.com"},
                                              "mine": {"email": "me@example.com"}}}
         cls.providers = all_providers(cls.config)
         for name, ids in (("agy", AGY), ("cursor", CURSOR), ("codex", CODEX), ("grok", GROK),
                           ("claude", ["opus", "sonnet", "fable"])):
-            status.put(f"catalog|{name}", ids, cls.config)
+            status.put(f"catalog|{name}/main", ids, cls.config)
 
     def parse(self, text):
         return request.parse(text, self.config, self.providers)
@@ -233,15 +323,15 @@ class Requests(unittest.TestCase):
 
     def test_accounts_fuzzy(self):
         self.assertEqual(self.parse("agy c")["accounts"], ["c"])
-        self.assertEqual(self.parse("agy gglianyue")["accounts"], ["c"])
-        self.assertEqual(self.parse("agy gglianyue@gmail.com")["accounts"], ["c"])
-        self.assertEqual(sorted(self.parse("agy gmail.com")["accounts"]), ["c", "d"])
+        self.assertEqual(self.parse("agy alex.smith")["accounts"], ["c"])
+        self.assertEqual(self.parse("agy alex.smith@example.org")["accounts"], ["c"])
+        self.assertEqual(sorted(self.parse("agy example.org")["accounts"]), ["c", "d"])
 
     def test_select_by_any_of_three_fields(self):
         sel = lambda t: request.select(t, self.config, self.providers)
         self.assertIn(("agy", "c"), sel("agy c"))                      # platform + folder name
-        self.assertEqual(sel("gglianyue"), [("agy", "c")])             # account email only
-        self.assertEqual(sel("agy gg 开头"), [("agy", "c")])             # any phrasing: the word gg
+        self.assertEqual(sel("alex.smith"), [("agy", "c")])             # account email only
+        self.assertEqual(sel("agy alex 开头"), [("agy", "c")])             # any phrasing: the word alex
         self.assertEqual(sel("*other*"), [("agy", "d")])               # glob, any platform
         self.assertIn(("agy", "main"), sel("agy 默认"))                   # the default folder
         self.assertNotIn(("agy", "main"), sel("agy de 开头"))             # default words match only exactly
@@ -265,7 +355,7 @@ class Requests(unittest.TestCase):
     def test_any_phrasing_finds_the_account(self):
         sel = lambda t: request.select(t, self.config, self.providers)
         self.assertEqual(sel("gemini c 那个账号"), [("agy", "c")])        # gemini = agy (its own platform)
-        for text in ("大概 ggl 那个", "agy something like gglian", "agy gglianyu", "ggl开头的", "账号 lianyue"):
+        for text in ("大概 alex 那个", "agy something like alex.smi", "agy alex.smit", "alex开头的", "账号 smith"):
             self.assertIn(("agy", "c"), sel(text), text)
 
     def test_api(self):

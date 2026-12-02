@@ -16,11 +16,11 @@ def _dir(name):
     return store.DATA_DIR / "inbox" / name
 
 
-def put(name, text, now=False):
+def put(name, text, now=False, source="Dispatcher"):
     d = _dir(name)
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"{time.time():.6f}-{os.getpid()}.json"
-    store.write_atomic(path, json.dumps({"text": text, "now": bool(now), "at": store.stamp(store.now())},
+    store.write_atomic(path, json.dumps({"text": text, "source": source, "now": bool(now), "at": store.stamp(store.now())},
                                         ensure_ascii=False))
     return path
 

@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 
 from .store import now
+from . import activity, readable
 
 class Result:
     def __init__(self):
@@ -72,6 +73,7 @@ class ProgressLog:
         self.source = run_dir / "stdout.log"
         self.offset, self.partial, self.words, self.session = 0, b"", [], None
         self.last_error = None
+        self.partial_speech = False
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self._write(header)
@@ -89,8 +91,13 @@ class ProgressLog:
 
     def _flush_words(self):
         if "".join(self.words).strip():
-            self._write("say: " + one_line("".join(self.words), 400))
+            self._speech("".join(self.words))
         self.words = []
+
+    def _speech(self, text):
+        readable.record(self.path.parent, "Agent", text, relay=not self.partial_speech)
+        self.partial_speech = False
+        self._write("say: " + one_line(text, 400))
 
     def _loop(self):
         try:
@@ -160,7 +167,10 @@ class ProgressLog:
             elif s.get("state") == "ERROR":
                 self._write("  failed or denied")
         elif ev == "step_update" and s.get("step_type") == "agent_response":
-            self.words.append(s.get("text_delta") or "")
+            delta = s.get("text_delta") or ""
+            activity.publish(self.path.parent.parent.name, "speech", delta)
+            self.partial_speech = self.partial_speech or bool(delta)
+            self.words.append(delta)
             if s.get("state") == "DONE":
                 self._flush_words()
         elif ev == "result":
@@ -169,10 +179,15 @@ class ProgressLog:
 
     def _claude(self, e, t):
         self._found_session(e.get("session_id"))
-        if t == "assistant":
+        if t == "stream_event":
+            delta = (e.get("event") or {}).get("delta") or {}
+            if delta.get("type") == "text_delta" and delta.get("text"):
+                activity.publish(self.path.parent.parent.name, "speech", delta["text"])
+                self.partial_speech = True
+        elif t == "assistant":
             for b in (e.get("message") or {}).get("content") or []:
                 if b.get("type") == "text" and b.get("text", "").strip():
-                    self._write("say: " + one_line(b["text"], 400))
+                    self._speech(b["text"])
                 elif b.get("type") == "tool_use":
                     self._write("run: " + claude_tool(b))
         elif t == "result":
@@ -188,7 +203,7 @@ class ProgressLog:
         elif t == "item.completed" and kind == "command_execution" and item.get("exit_code"):
             self._write(f"  exit {item.get('exit_code')}")
         elif t == "item.completed" and kind == "agent_message":
-            self._write("say: " + one_line(item.get("text", ""), 400))
+            self._speech(item.get("text", ""))
         elif t == "item.completed" and kind == "file_change":
             for ch in item.get("changes", []):
                 self._write(f"edit: {ch.get('kind', '?')} {ch.get('path', '?')}")
@@ -211,7 +226,7 @@ class ProgressLog:
             parts = (e.get("message") or {}).get("content") or []
             text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
             if text.strip():
-                self._write("say: " + one_line(text, 400))
+                self._speech(text)
         elif t == "tool_call" and e.get("subtype") == "started":
             self._write("run: " + cursor_tool(e))
         elif t == "result":
@@ -252,10 +267,19 @@ def codex_cmd(args, model, run_dir, prompt):
     return cmd + ["-"], prompt
 
 
+def codex_final_text(item):
+    """A declared final answer, or unphased text from providers that omit message phases."""
+    if item.get("phase") in (None, "final_answer"):
+        return item.get("text") or ""
+    return ""
+
+
 def codex_parse(run_dir, res):
     # Codex reports errors it then recovers from ("Reconnecting... 2/5"); only errors after the last
     # completed turn, or a failed turn, mean the run failed.
     pending = []
+    phased = False
+    completed = False
     for line in (run_dir / "stdout.log").read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             ev = json.loads(line)
@@ -264,15 +288,17 @@ def codex_parse(run_dir, res):
         t = ev.get("type")
         if t == "thread.started":
             res.session = ev.get("thread_id")
+        elif t == "turn.started":
+            completed, phased, res.final = False, False, ""
         elif t == "turn.completed":
+            completed = True
             pending = []
             u = ev.get("usage") or {}
             if u:
                 tk = res.tokens or {"input": 0, "cached_input": 0, "output": 0}
                 tk["input"] += u.get("input_tokens", 0)
                 tk["cached_input"] += u.get("cached_input_tokens", 0)
-                # Reasoning counted on top of output: overestimating keeps the budget guard safe.
-                tk["output"] += u.get("output_tokens", 0) + u.get("reasoning_output_tokens", 0)
+                tk["output"] += u.get("output_tokens", 0)
                 res.tokens = tk
             if u.get("input_tokens") or u.get("output_tokens"):
                 res.usage = (f"in {u.get('input_tokens', 0):,} (cached {u.get('cached_input_tokens', 0):,}),"
@@ -293,13 +319,15 @@ def codex_parse(run_dir, res):
                 for ch in item.get("changes", []):
                     res.files.append(f"{ch.get('kind', '?')} {ch.get('path', '?')}")
             elif it == "agent_message":
-                res.final = item.get("text", "") or res.final
+                phased |= item.get("phase") is not None
+                res.final = codex_final_text(item) or res.final
             elif it == "error" and "is deprecated" not in item.get("message", ""):
                 # Config deprecation notices arrive as error items; they are warnings, not a failed run.
                 res.errors.append(item.get("message", "")[:500])
     res.errors += pending
+    res.incomplete = not completed
     last = run_dir / "final.md"
-    if last.exists() and last.read_text(encoding="utf-8").strip():
+    if not phased and last.exists() and last.read_text(encoding="utf-8").strip():
         res.final = last.read_text(encoding="utf-8").strip()
 
 
@@ -374,15 +402,16 @@ def claude_tool(block):
 
 
 # write mode: edits inside the working dir; Bash runs in Claude Code's sandbox (no writes
-# elsewhere, no network). Use full mode when a task needs the network.
+# elsewhere). The network isn't limited: "*" admits every host through the sandbox proxy.
 CLAUDE_WRITE_SETTINGS = json.dumps({"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True,
-                                                "allowUnsandboxedCommands": False}})
+                                                "allowUnsandboxedCommands": False,
+                                                "network": {"allowedDomains": ["*"]}}})
 
 
 def claude_cmd(args, model, run_dir, prompt):
-    cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--model", model, "--effort", args.effort]
+    cmd = ["claude", "-p", "--output-format", "stream-json", "--include-partial-messages", "--verbose", "--model", model, "--effort", args.effort]
     if args.mode == "read":
-        cmd += ["--allowedTools", "Read,Glob,Grep"]
+        cmd += ["--allowedTools", "Read,Glob,Grep,WebFetch,WebSearch"]     # read-only, not offline
     elif args.mode == "write":
         cmd += ["--permission-mode", "acceptEdits", "--settings", CLAUDE_WRITE_SETTINGS]
     else:
@@ -407,13 +436,17 @@ def claude_parse(run_dir, res):
     out = (run_dir / "stdout.log").read_text(encoding="utf-8", errors="replace").strip()
     events, _ = json_events(out)
     if not events:
-        res.final = res.plain_output = out
+        res.plain_output = out
+        res.incomplete = True
         return
     said, result = [], None
     for e in events:
         res.session = e.get("session_id") or res.session
         t = e.get("type")
         if t == "assistant":
+            if result is not None:
+                result = None
+                said.clear()
             for b in (e.get("message") or {}).get("content") or []:
                 if b.get("type") == "text":
                     said.append(b.get("text", ""))
@@ -427,6 +460,8 @@ def claude_parse(run_dir, res):
         res.incomplete = True
         return
     res.final = str(result.get("result") or "").strip() or "\n".join(x for x in said if x.strip()).strip()
+    if result.get("structured_output") is not None:
+        res.final = json.dumps(result["structured_output"], ensure_ascii=False)
     if result.get("is_error") or result.get("subtype") != "success":
         res.errors.append(one_line(f"{result.get('subtype')}: {result.get('result') or result.get('errors') or ''}", 500))
     res.cost = result.get("total_cost_usd")
@@ -511,7 +546,9 @@ def gemini_tool(step):
 
 # read mode: agy has no read-only sandbox, so its file-edit tools are denied and the brief says so.
 # A shell command can still write inside the folder; check the diff when it matters.
-GEMINI_READ_SETTINGS = json.dumps({"permissions": {"deny": ["write_file(*)"]}})
+# Both modes: the sandbox's network follows the read_url grants, and the network isn't limited.
+GEMINI_READ_SETTINGS = json.dumps({"permissions": {"deny": ["write_file(*)"], "allow": ["read_url(*)"]}})
+GEMINI_WRITE_SETTINGS = json.dumps({"permissions": {"allow": ["read_url(*)"]}})
 GEMINI_READ_NOTE = "READ-ONLY TASK: do not create, edit or delete any file, by tool or by shell command.\n\n"
 
 
@@ -525,7 +562,7 @@ def gemini_cmd(args, model, run_dir, prompt):
     if args.mode == "read":
         cmd += ["--sandbox", "--settings", GEMINI_READ_SETTINGS]
     elif args.mode == "write":
-        cmd += ["--sandbox"]
+        cmd += ["--sandbox", "--settings", GEMINI_WRITE_SETTINGS]
     else:
         cmd += ["--dangerously-skip-permissions"]
     for d in args.add_dir or []:

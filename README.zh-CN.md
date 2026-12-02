@@ -4,7 +4,7 @@
 
 [English](README.md)
 
-foreman 让编码智能体像派活给自己的 subagent 一样，把任务交给别的编码智能体，拿回一份干净的报告。它按 [Agent Skills](https://agentskills.io) 格式编写，附一个小的 Python 命令行（Python 3.9+；调用各 CLI 平台只用标准库），支持 Linux、macOS、Windows。安装方式任选（见[安装](#安装)）：
+Foreman 让宿主智能体跨平台派活、讨论和评审，也可以按阶段自动完成任务。它按 [Agent Skills](https://agentskills.io) 格式编写，附一个小的 Python 命令行（Python 3.9+；调用各 CLI 平台只用标准库），支持 Linux、macOS、Windows。安装方式任选（见[安装](#安装)）：
 
 - 用 [skills.sh](https://skills.sh) 的 skills 命令行一条命令安装；
 - 对智能体说一句「帮我安装 https://github.com/lian-yue/foreman」，让它自己装；
@@ -18,14 +18,14 @@ Grok 和 Cursor 已支持，但默认关闭（`platforms.<名称>.enabled`）。
 ## 能做什么
 
 - **按难度路由**：低 / 中 / 高 / 超难四档，每档是一串「平台 + 模型 + 强度」，各带整数 `priority`（0 = 不启用）。数字小的先用；同级的按任务均衡分配，一个对话始终留在开始它的那个目标上。
-- **每个平台多账号**：可排序（第一个就是默认）或同级均衡。按名字或邮箱模糊指定：`agy c`、`agy gglianyue`。能从平台读到登录邮箱就自动记下，两个账号像是同一个登录时会提醒。
+- **每个平台多账号**：可排序（第一个就是默认）或同级均衡。按名字或邮箱模糊指定：`agy c`、`agy alex.smith`。能从平台读到登录邮箱就自动记下，两个账号像是同一个登录时会提醒。
 - **自动用最新模型**：不写版本就用该系列在平台模型列表里的最新版。平台自家模型直接说名字（`sol`、`opus`、`neon`、`grok`），别家模型要带平台名（`cursor grok`、`agy opus`）。
 - **按额度自动切换**：额度用完 → 冷却到重置时间 + 1 分钟（不知道时间就按默认小时数），换下一个；429 且等待时间短就等一下重试。模型列表、额度、登录状态、冷却共用一个状态缓存：在 `min(上次检查 + TTL, 重置时间 + 1 分钟)` 之前直接用缓存，过了再实际查一次（TTL 默认 1 小时），所以提前重置也能发现。
 - **API 余额**：说一次余额，之后每次调用按 token 估算扣除，低于下限自动停用。API 只在你点名或配置里启用时才用。
 - **像 subagent 一样对话**：`send` 接着同一个对话；`show` 显示每一轮的请求、过程和回答；`watch` 实时看进度。
 - **靠规划互不影响**：写任务登记自己的可写范围（`--writes`，不给就是整个工作目录；临时目录始终可写）。范围重叠默认允许（规划已经让任务互不影响，比如两个任务都可写整个目录），只提示一句谁也在写；需要时用 `--on-conflict refuse|wait|isolate` 拒绝、排队或隔离运行：独立 git worktree / 分支或目录副本（`--isolate`），`foreman patch` 取它的改动。
 - **只读模式**：`--mode read` 用于一切不该改动东西的工作（审计、审查、调研、问答、分析、规划），各平台都真正只读；可以加 `--writes` 指定少数可写的地方（支持通配，如 `'**/.cache/**'` 表示各级目录下的 `.cache`），临时目录始终可写，其他地方的修改一律拒绝。
-- **统一审批链**：所有平台的权限请求走同一条链，审批者按你配的顺序：`rules`（规则）、`auto`（信任平台沙箱）、`allow` / `deny`、`model:<任意模型>`（让某个模型审）、`host`（派活的智能体或你本人，用 `foreman approvals / approve / deny`）。agy、Cursor 走 ACP，Claude Code 走它的 host 审批，Codex 走它的 app-server；Grok 没有可接管的接口，在自己的沙箱里运行。
+- **统一审批链**：所有平台的权限请求走同一条链，审批者按你配的顺序：`rules`（规则）、`auto`（信任平台沙箱）、`allow` / `deny`、`model:<任意模型>`（让某个模型审）、`host`（派活的智能体或你本人，用 `foreman approvals / approve / deny`）。agy、Cursor 走 ACP，Claude Code 走它的 host 审批，Codex 走它的 app-server（命令都在 Codex 自己的沙箱里跑，只有要跳出沙箱时才来问，`auto` 永远不批这种请求）；Grok 没有可接管的接口，在自己的沙箱里运行。
 - **认得自己**：foreman 所在的平台加上它登录的那个账号就是「自己」，不分桌面版还是 CLI。请求命中自己（在 Claude Code 里说 `opus`、在 Codex 里说 `sol`）就用宿主自己的 subagent；只有同平台的另一个账号（如 `claude work`）或别的平台才通过 foreman 调用 CLI。
 - **像自己的 subagent 一样交接和商量**：`--context <文件>` 把你知道的（对话摘要、已定的事、已有结论）交给它。它需要决定时以 `QUESTION: ...` 结尾提问，由你设定的链来回答（`consult set`、`--consult`）：别的模型马上回答，或者交回派活的智能体（任务暂停，退出码 9，用 `foreman send` 回答后继续），它可以先和你、自己的 subagent 或别的 agent 商量再答。
 - **运行中插入消息**：任务在跑时 `foreman send <名字>` 把消息交给它：默认在下一个节点（Codex 插进当前这一轮；其他平台在当前这一轮结束后、同一个对话里接着处理），`--now` 打断当前这一轮立刻处理。
@@ -146,7 +146,7 @@ python3 ~/foreman/install.py
 
 1. **看哪些已就绪：** `foreman status --quota` 列出每个平台、它的账号、登录、额度以及什么挡着它。
 2. **默认账号**就是各 CLI 自己的登录，原样使用：没登录的话照常登录 `codex`、`claude`、`agy`。
-3. **同一平台再加账号**（可选）：`foreman account add agy b`，然后在终端里 `foreman account login agy b`，用那个账号登录（没有浏览器的机器上 CLI 会打印一个链接：在任意电脑上打开，再把授权码贴回去）。`foreman account label agy b` 记下它的邮箱；两个账号像是同一个登录时 `foreman status` 会提醒。
+3. **同一平台再加账号**（可选）：`foreman account add agy b`，然后在终端里 `foreman account login agy b`，用那个账号登录（没有浏览器的机器上 CLI 会打印一个链接：在任意电脑上打开，再把授权码贴回去）。`foreman account label agy b` 记下它的邮箱；`foreman status` 和 `foreman account list` 会显示每个账号的订阅类型（Codex、Claude Code、agy 能自己读出来；读不到的平台可以用 `foreman account plan <平台> <账号> <类型>` 手动设）；两个账号像是同一个登录时 `foreman status` 会提醒。
 4. **API**（可选，只在你点名时使用）：key 用管道传入，不要写在命令行上：`echo "$KEY" | foreman key openai-api`（中转或兼容接口可加 `--base-url`）。用 OpenAI、Anthropic API 时先建一次 SDK venv：
 
    ```sh
@@ -180,12 +180,46 @@ foreman config list;  foreman tier set ultra "astra 超高, agy neon 超高";  f
 foreman account add agy d;  foreman account order agy c,main;  foreman pause agy/b;  foreman clear agy/b
 ```
 
+## 独立能力和自动编排
+
+### 套餐、窗口与剩余 token
+
+运行 `foreman status --quota` 或 `foreman status --quota --json` 查看各账号实际报告的额度窗口。Codex 查询 app-server，旧版可回读带日期的本地快照；Claude Code 使用支持的 `get_usage` 控制接口；Antigravity 读取 `/usage`。接口未报告的窗口保持为空。API 账号可用 `foreman account plan openai-api main "月度点数包"` 标记套餐，用 `foreman balance openai-api 50` 录入余额。
+
+成功且有 token 计数的调用，以及显式额度查询，会在缓存到期时采样。订阅估算使用同一账号、额度池和重置周期的占用变化，按 Foreman 记录的输入加输出换算。默认至少两个独立区间，每段至少下降两个百分点。范围包含百分比取整的影响；其他客户端的用量及模型、缓存和推理强度的变化都会影响结果。样本不足时只显示服务商数据。API 按同一账号和模型近期实际的输入、缓存、输出比例与已配置价格，分别估算全部余额及扣除保留额后可用的 token。默认回看 30 天，参数见 `foreman config quota_estimates`；近 5 小时和 7 天实际用量仍用 `foreman usage --hours 5`、`foreman usage --days 7` 查看。
+
+用 `foreman audit --kind scratch` 查看目录判定使用的文件结构、文档名称、实际展示长度及材料摘要指纹。日志保留成员评分和依据，文档正文留在原文件。用 `foreman audit --kind discussion` 看讨论结论和最后一轮成员意见，`foreman audit --kind stage` 看每阶段直接执行或先讨论的依据、执行者和权限模式。目录判定仍不明确时维持只读。
+
+规划和阶段设计先校验输出，再发给成员投票。模型可在 JSON 前后附解释或使用代码围栏，Foreman 按当前角色的字段选取完整对象。多个有效审批结论互相矛盾时，审批链继续寻找有效判断。会话续接的 Codex 用量按实际发起的回合记账，缓存率使用缓存输入除以总输入。
+
+派活前，宿主把此前对话中已经确认的要求按主题传入，例如 `foreman do --name report --requirement '读者=产品经理' --requirement '交付格式=CSV' '整理调研结果'`。运行中改成交付 PDF，可用 `foreman send report --requirement '交付格式=PDF'`；撤销格式限制用 `foreman send report --requirement '交付格式='`。其他主题继续有效。普通讨论和待定提案留在对话里。确认项属于该任务及其后代，同一主题以这条任务分支上的最新确认为准。
+
+新会话收到当前确认项。能续接且稳定上下文一致的原生会话只补发变化；无状态 API 在预算内重建上下文，把稳定前缀和可复用历史放在确认项之前。用 `foreman usage --json` 查看后端实际报告的输入和缓存 token。
+
+单次派活用 `run`，讨论选择用 `discuss`，只规划用 `plan`，独立评审用 `review`。需要自动完成整个任务时用 `do`。初轮确定原始目标、约束和阶段成果。走到某个阶段，成员再根据上一步的实际结果提出方案、比较取舍并选择执行者。已有明确依据的步骤可以直接做，最后一次评审核对主人的原始交付要求。
+
+```sh
+foreman discuss "选出适合普通读者的报告结构"
+foreman plan --rules "给出可复核的来源" "准备调研报告"
+foreman do --mode read "对照原始需求比较这两份方案"
+foreman review "修改后的报告是否说明了适用人群"
+foreman show NAME --dialogue
+foreman watch NAME --dialogue -f
+foreman watch NAME --json --after 0 -f
+```
+
+实时记录显示任务原文、选用的成员、公开发言、阶段决定及最终回答。JSON 事件带父任务、成员、根任务和续读位置。有原生子代理工具的宿主可用 `--native` 启动协调任务，接收派发事件，在原生子代理里执行 `foreman work TICKET`。同一成员任务只领取一次，超时未领取时由 Foreman 自行执行。终端和桌面使用相同的事件协议。编排运行时可用 `foreman send NAME "补充要求"` 插话，`--now` 会请求正在执行的成员立即处理。原生子任务的展示位置由宿主决定。可查阅三家的子代理说明。[Claude Code](https://code.claude.com/docs/en/sub-agents)、[Codex](https://developers.openai.com/codex/subagents/) 和 [Antigravity](https://antigravity.google/docs/subagents)。
+
+通过对话改配置时，宿主调用 `foreman config`。例如 `foreman config reviews.approval.max_members 3 --project` 修改项目上限，`foreman config --unset reviews.approval.max_members --project` 恢复继承值。用 `config panels`、`reviews`、`context`、`scratch`、`display`、`supervise`、`workflow` 可查看对应设置。最大人数、轮数、上下文预算都是上限；配置的最低人数、模型数、公司数按可用成员计算。目录判定默认缓存一小时。命令审批默认只管本次；设置 `approval.cache_minutes` 后，同一任务、作用域、规则下的相同请求可复用结果。用 `foreman audit` 查依据，用 `foreman audit fix ID yes|no` 将纠错写入配置。
+
 ## 已知限制
 
 - agy 和 Cursor 只能通过命令行参数接收任务说明：说明太长会超出系统限制（这时会换下一个候选），同机其他用户也能在 `ps` 里看到。长材料请放进文件让智能体去读。
 - 「改动的文件」是按整个仓库前后的 `git status` 对比得出的，同一仓库里并行的任务会看到彼此的改动。
 - API 的 agent 模式要把 key 放进智能体的环境变量（厂商 CLI 需要），智能体执行的命令理论上能把它打印出来。
 - 共享的文件（各平台的白名单）就是主账号的原文件：CLI 改写自己的设置时，所有共享它的账号都会变。不想受影响的账号用 `account share ... off`。
+- 只读阶段由原生沙箱约束 shell 写入。Codex 支持给已经识别的具体缓存目录增加写权限；配置排除的 glob 在这些缓存目录内由原生沙箱限制访问。没有可验证的只读 shell 隔离时，Foreman 只放行受限的查看命令，文件编辑仍单独审批。
+- agy 在有审批链时的写任务走 ACP，它的终端沙箱没有网络（ACP 传不了打开网络的 `read_url` 授权）。其它运行不论只读还是写，都可以联网。
 - 同一台机器、同一个出口 IP，平台仍能看出这些账号来自同一设备；分开目录改变不了这一点。
 
 目录结构和测试见 [README.md](README.md#layout)；智能体读的是 [skills/foreman/SKILL.md](skills/foreman/SKILL.md)。

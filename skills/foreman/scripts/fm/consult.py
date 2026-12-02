@@ -13,9 +13,6 @@ An answer goes back to the agent as the next turn of the same conversation; at m
 consult.max_rounds questions per run are answered this way.
 """
 import json
-import subprocess
-import sys
-from pathlib import Path
 
 from .backends import one_line
 
@@ -41,25 +38,16 @@ def preamble(config, job):
     return (config.get("consult") or {}).get("preamble", "") if chain_of(config, job) else ""
 
 
-def ask_model(job, words, question):
-    """One model's answer to an agent's question, or None when it is unsure or fails."""
-    brief = (f"A coding agent working in {job.cd} on the task below asks a question before going on. "
-             f"Answer it so the agent can continue: decide where a decision is needed, give the information "
-             f"if you can find it (you may read the folder). If you can't answer well, reply only UNSURE.\n\n"
-             f"## The agent's task\n{one_line(getattr(job, 'task_summary', ''), 3000)}\n\n## Its question\n{question}")
-    cmd = [sys.executable, str(Path(__file__).resolve().parent.parent / "foreman.py"), "run", "--use", words,
-           "--mode", "read", "--quiet", "--timeout", "600", "-C", job.cd, "--approve", "auto", "--consult", "none"]
-    if "api" in words.lower().split():
-        cmd += ["--oneshot", "--user-asked"]
-    try:
-        r = subprocess.run(cmd + [brief], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=720)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    text = r.stdout.strip()
-    if r.returncode or not text or text.upper().startswith("UNSURE"):
-        return None
-    return text
+def ask_model(config, job, words, question):
+    from . import readable, roles
+    request = ("Answer the question against the owner's task and applicable rules. "
+               'If earlier conversation is needed, return {"need":"specific missing evidence"}. '
+               "If unresolved, reply UNSURE.\n\n" + question)
+    def ask(excerpts):
+        return roles.ask(config, job, "consult", words, request, excerpts, timeout=600)
+    history = readable.history(job, config["context"]["max_messages"])
+    reply, _ = readable.gather(config, roles.role_context(job, "consult"), request, history, config["consult"], ask)
+    return reply if reply and not reply.upper().startswith("UNSURE") else None
 
 
 def answer(config, job, question, echo):
@@ -67,10 +55,24 @@ def answer(config, job, question, echo):
     for who in chain_of(config, job):
         if who == "none":
             return None, "none"
+        if who.startswith("panel:"):
+            from . import panel, readable, roles
+            from .providers import all_providers
+            providers = all_providers(config)
+            prompt = question + '\nIf the discussion needs more context, agree on {"need":"specific missing evidence"}.'
+            def ask(excerpts):
+                request = readable.render(config, {}, excerpts, prompt)
+                result = panel.discuss(config, providers, job, who.partition(":")[2], request)
+                return result["draft"] if result["status"] in panel.ACCEPTED else None
+            history = readable.history(job, config["context"]["max_messages"])
+            reply, _ = readable.gather(config, roles.fixed_context(job), prompt, history, config["consult"], ask)
+            if reply:
+                return reply, who
+            continue
         if who.startswith("model:"):
             words = who[len("model:"):].strip()
             echo(f"asking {words}: {one_line(question, 200)}")
-            text = ask_model(job, words, question)
+            text = ask_model(config, job, words, question)
             if text:
                 echo(f"{words} answered: {one_line(text, 300)}")
                 return text, words
@@ -93,7 +95,7 @@ def native_answers(config, job, questions, echo):
     """Answers for a platform's own ask-the-user request (Codex requestUserInput) during a turn. A
     turn can't pause, so only the chain's model approvers can answer; otherwise the agent is told to
     ask at the end of its turn."""
-    models_only = [c for c in chain_of(config, job) if c.startswith("model:")]
+    models_only = [c for c in chain_of(config, job) if c.startswith(("model:", "panel:"))]
     out = {}
     for q in questions:
         text = q.get("question") or q.get("header") or json.dumps(q, ensure_ascii=False)

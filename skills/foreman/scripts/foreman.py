@@ -19,12 +19,13 @@ import json
 import os
 import re
 import sys
+import uuid
 from datetime import timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fm import accounts, apis, catalog, routing, status, store, workspace  # noqa: E402
+from fm import accounts, activity, apis, catalog, operations, readable, roles, routing, status, store, supervise, workspace  # noqa: E402
 from fm import request as req_mod  # noqa: E402
 from fm import run as runner  # noqa: E402
 from fm.providers import ACCOUNT_RE, MAIN, all_providers  # noqa: E402
@@ -54,6 +55,15 @@ def cmd_run(args):
     prompt = runner.read_prompt(args.prompt, args.prompt_file)
     if not prompt:
         die("no task given (pass text, pipe stdin, or use --prompt-file)")
+    if args.role_input or args.context_input:
+        if args.role_input and (args.mode != "read" or args.writes or args.add_dir or args.isolate):
+            die("a review role requires a read-only run")
+        envelope = json.loads(prompt)
+        fixed, prompt = envelope["context"], envelope["request"]
+        if args.role_input:
+            args.approve, args.consult = "rules,deny", "none"
+    else:
+        fixed = readable.blocks(config, args.cd, args.rules, args.memory, prompt, args.requirement)
     for f in args.context or []:
         # What the dispatcher knows that the agent can't find in the folder: a summary of the
         # conversation, decisions, findings so far (like forking a subagent with context).
@@ -64,6 +74,8 @@ def cmd_run(args):
         prompt = f"## Context from the dispatcher ({Path(f).name})\n\n{text.strip()}\n\n## Task\n\n{prompt}"
     efforts = config.get("efforts", ["medium", "high", "xhigh"])
     spec = None
+    if args.model_version and not (args.use or args.agent):
+        die("--model-version requires --use or --agent")
     if args.use or args.agent:
         spec = req_mod.parse(args.use or "", config, providers) if args.use else \
             {"provider": None, "accounts": [], "family": None, "version": None, "effort": None, "fast": False,
@@ -72,13 +84,17 @@ def cmd_run(args):
             spec["provider"] = provider_or_die(providers, args.agent).name
         if args.model:
             spec["family"] = args.model
+        if args.model_version:
+            spec["version"] = args.model_version
         if args.account:
             p = providers[spec["provider"]] if spec.get("provider") else None
             spec["accounts"] = accounts.match(config, p, args.account.split(",")) if p else []
             if p and not spec["accounts"]:
                 die(f"no {p.name} account matches '{args.account}' (see `foreman account list {p.name}`)")
         p = providers[spec["provider"]] if spec.get("provider") else None
-        if p and p.kind == "cli" and not spec.get("self"):
+        if (args.role_input or args.context_input) and p:
+            spec["self"] = False
+        elif p and p.kind == "cli" and not spec.get("self"):
             names = spec["accounts"] or [n for n, _ in accounts.accounts(config, p)]
             names = [n for n in names if not req_mod.is_self(config, providers, p.name, n)]
             if not names:
@@ -101,7 +117,7 @@ def cmd_run(args):
         if p.kind == "api" and not args.user_asked:
             die(f"{p.name} is used only when the user asks for it; pass --user-asked once they have", runner.EXIT_NOT_ASKED)
         cands = routing.named_candidates(config, p, spec, effort or "high")
-        if p.kind == "api":
+        if p.kind == "api" and not args.role_input:
             # The user asked for this API again: that lifts a quota block on the accounts asked for.
             keys = {c.key for c in cands}
             store.update_state(lambda st: [st.get("api_blocked", {}).pop(k) for k in list(st.get("api_blocked", {}))
@@ -140,10 +156,21 @@ def cmd_run(args):
                                                       int(config.get("default_timeout_seconds", 1800))))
     if not Path(job.cd).is_dir():
         die(f"--cd {job.cd} is not a directory")
+    job.fixed_context, job.role_input = fixed, args.role_input
+    job.allow_host_account = args.role_input or args.context_input
+    job.role_history = envelope.get("history", []) if args.role_input or args.context_input else []
+    job.run_name = name
+    job.live_dialogue = config["display"]["live_dialogue"]
+    job.supervise = config["supervise"]["enabled"] if args.supervise is None else args.supervise
     if args.mode == "read" and args.writes:
         # Read-only except some places (e.g. **/.cache/**): a writing sandbox, and every edit is checked
         # against those places (approvals), anything else refused.
         job.mode, job.read_only = "write", True
+        # The agent has to know where it may write and how: some sandboxes (Codex read-only) let
+        # the file-editing tool write there after approval, but never a shell redirection.
+        prompt += ("\n\nThis is a read-only task: change no files, except that you may write in "
+                   + ", ".join(args.writes) + ". Write those files with your file-editing tool, "
+                   "not with shell commands (a shell write may be blocked by the sandbox).")
     if not args.quiet:
         print(f"started: {name}  (watch: foreman watch {name} · conversation: foreman show {name})",
               file=sys.stderr, flush=True)
@@ -157,9 +184,13 @@ def cmd_run(args):
         prompt = f"{prompt}\n\n{consult_mod.preamble(config, job)}"
     runner.note_session(name, approve=args.approve, writes=args.writes, cd=job.cd, add_dir=args.add_dir, consult=job.consult,
                         read_only=getattr(job, "read_only", False), home_folder=str(store.START[0].resolve()),
-                        isolation=getattr(job, "isolation", None))
+                        isolation=getattr(job, "isolation", None), fixed_context=fixed, role_input=args.role_input, allow_host_account=job.allow_host_account,
+                        supervise=job.supervise, objective=prompt, confirmed_changes={}, delivered_context={},
+                        role_schema=(args.schema or "") if args.role_input else "")
     try:
-        out, tried = runner.run_task(config, job, cands, prompt, name, quiet=args.quiet)
+        with activity.live(name, not job.quiet and config["display"]["live_dialogue"]), roles.lifetime(job), supervise.monitor(config, providers, job):
+            out, tried = runner.run_task(config, job, cands, prompt, name, quiet=args.quiet)
+            activity.publish(name, "Status", out.kind if out else "No eligible candidate")
     finally:
         workspace.unlock(name)
     _notes(out, job, note)
@@ -173,17 +204,58 @@ def cmd_send(args):
     """Continue a conversation like SendMessage to a subagent: same provider, account, model,
     effort, folder and agent conversation."""
     config, providers = setup()
-    rec = runner.load_sessions().get(args.name)
-    if not rec:
-        die(f"no conversation named '{args.name}' (see `foreman sessions`)")
-    if runner.is_running(rec):
-        # Running: hand the message to it. Default: at its next point (Codex: inside the current turn;
-        # others: right after the current turn, same conversation). --now: interrupt and take it now.
-        prompt = runner.read_prompt(args.prompt, args.prompt_file)
-        if not prompt:
-            die("no message given (pass text or pipe stdin)")
-        from fm import inbox
-        inbox.put(args.name, prompt, now=args.now)
+    from fm import inbox
+    requested = readable.confirmations(args.requirement)
+    message = runner.read_prompt(args.prompt, args.prompt_file)
+    if not message and not requested:
+        die("no message or confirmed requirement given")
+    additions = {"rules": readable.inputs(args.rules), "memory": readable.inputs(args.memory)}
+    # Serialize an owner's revision and its live notifications in the same order across senders.
+    with store.locked():
+        sessions = runner.load_sessions()
+        rec = sessions.get(args.name)
+        if not rec:
+            die(f"no conversation named '{args.name}' (see `foreman sessions`)")
+        composed = rec.get("kind") in ("do", "discuss", "plan", "review")
+        if composed and not store.pid_alive(rec.get("activity_pid")):
+            die(f"{args.name} has finished; start a new task with the follow-up brief")
+        running = runner.is_running(rec)
+        fixed = rec.setdefault("fixed_context", {})
+        changes = readable.confirm(sessions, args.name, requested)
+        if not message and not changes and not any(additions.values()):
+            print("confirmed requirements are already current")
+            return
+        for key, values in additions.items():
+            if values:
+                fixed.setdefault(key, []).extend(values)
+        if composed and message:
+            fixed.setdefault("directions", []).append(message)
+        effective = roles.fixed_context(argparse.Namespace(run_name=args.name, fixed_context=fixed), sessions)
+        readable.render(config, effective, [], message, rec.get("model"))
+        update = readable.requirement_text(changes, update=True)
+        live_message = readable.render(config, additions, [], "\n\n".join(s for s in (update, message) if s))
+        if running:
+            rec["last_instruction"] = uuid.uuid4().hex
+        if changes or running or composed or any(additions.values()):
+            store.write_atomic(store.SESSIONS_FILE, json.dumps(sessions, indent=1, ensure_ascii=False))
+        if running:
+            inbox.put(args.name, live_message, now=args.now)
+        if composed or changes:
+            for child, state in sessions.items():
+                if child == args.name or not runner.is_running(state):
+                    continue
+                if args.name not in readable.ancestry(sessions, state.get("parent")):
+                    continue
+                if state.get("role_input"):
+                    if changes:
+                        inbox.put(child, live_message + "\nRe-evaluate the pending question in its requested format.", now=args.now)
+                else:
+                    inbox.put(child, live_message, now=args.now)
+    if composed:
+        activity.publish(args.name, "Owner", live_message)
+        print(f"received by {args.name}")
+        return
+    if running:
         print(f"sent to running '{args.name}' " + ("now (its current turn is interrupted)" if args.now else
               "for its next point (Codex: in the current turn; others: right after it)")
               + f"; follow it with foreman watch {args.name} -f")
@@ -194,17 +266,22 @@ def cmd_send(args):
         die(f"'{args.name}' worked in {rec['cd']}, which no longer exists")
     if not oneshot and not rec.get("session"):
         die(f"'{args.name}' stopped before the agent opened a conversation; start a new run")
-    prompt = runner.read_prompt(args.prompt, args.prompt_file)
-    if not prompt:
-        die("no message given (pass text or pipe stdin)")
+    prompt = message or "Continue under the updated requirements."
     cand = routing.Candidate(p, rec["account"], rec["model"], rec["effort"], (0, 0), exact=True)
     job = argparse.Namespace(mode=args.mode or rec.get("mode", "write"), cd=rec["cd"], add_dir=None, image=None,
-                             schema=None, resume="history" if oneshot else rec["session"], quiet=args.quiet,
+                             schema=rec.get("role_schema") or None, resume="history" if oneshot else rec["session"], quiet=args.quiet,
                              oneshot=oneshot, files=args.file, timeout=args.timeout,
                              approve=args.approve or rec.get("approve"), writes=rec.get("writes"), allow_rules=[],
                              read_only=bool(rec.get("read_only")) and not args.mode,
                              consult=consult_chain(args.consult) if args.consult else rec.get("consult"))
     job.add_dir = rec.get("add_dir")
+    job.fixed_context, job.role_input = fixed, rec.get("role_input", False)
+    job.allow_host_account = rec.get("allow_host_account", job.role_input)
+    job.run_name = args.name
+    job.live_dialogue = config["display"]["live_dialogue"]
+    job.supervise = rec.get("supervise", config["supervise"]["enabled"]) if args.supervise is None else args.supervise
+    if job.role_input and job.mode not in ("read", "oneshot"):
+        die("a review conversation is read-only")
     if p.name == "grok" and job.mode != rec.get("mode", "write"):
         die(f"grok keeps a conversation's sandbox ({rec.get('mode')}); start a new run for --mode {job.mode}")
     note, err = workspace.acquire(config, job, args.name, args.on_conflict, None, job.timeout,
@@ -212,7 +289,9 @@ def cmd_send(args):
     if err:
         die(err, workspace.EXIT_CONFLICT)
     try:
-        out, tried = runner.run_task(config, job, [cand], prompt, args.name, quiet=args.quiet, follow_up=True)
+        with activity.live(args.name, not job.quiet and config["display"]["live_dialogue"]), roles.lifetime(job), supervise.monitor(config, providers, job):
+            out, tried = runner.run_task(config, job, [cand], prompt, args.name, quiet=args.quiet, follow_up=True)
+            activity.publish(args.name, "Status", out.kind if out else "No eligible candidate")
     finally:
         workspace.unlock(args.name)
     _notes(out, job, note)
@@ -242,10 +321,11 @@ def _notes(out, job, note):
 
 
 def approval_writable(change_line, job):
-    from fm import approval
+    from fm import approval, scratch
     path = change_line.split(" ", 1)[-1]
     top = workspace._git(job.cd, "rev-parse", "--show-toplevel")[1] or job.cd
-    return approval._writable(str(Path(top) / path), job)
+    absolute = str(Path(top) / path)
+    return approval._writable(absolute, job) or scratch.permits(store.load_config(job.cd), job, absolute)
 
 
 def cmd_patch(args):
@@ -259,6 +339,9 @@ def cmd_show(args):
     """A conversation as text: every turn's request, the agent's steps and its answer."""
     rec = runner.load_sessions().get(args.name)
     path = runner.session_dir(args.name) / "transcript.md"
+    if rec and (args.dialogue or not rec.get("provider")):
+        activity.stream(args.name, rec.get("root") or args.name)
+        return
     if not rec and not path.exists():
         die(f"no conversation named '{args.name}'")
     if rec:
@@ -278,6 +361,10 @@ def cmd_show(args):
 def cmd_watch(args):
     import time
     rec = runner.load_sessions().get(args.name)
+    if rec and (args.dialogue or args.json or args.after is not None or not rec.get("provider")):
+        activity.stream(args.name, rec.get("root") or args.name, after=args.after or 0,
+                        recent=None if args.after is not None else args.lines, follow=args.follow, raw=args.json)
+        return
     if not rec or not rec.get("run_dir"):
         die(f"no live progress for '{args.name}'")
     running = runner.is_running(rec)
@@ -351,6 +438,7 @@ def account_state(config, state, p, name, rec, probe):
     cand = routing.Candidate(p, name, p.settings.get("default_model") or "", "high", (0, 0))
     info = {"provider": p.name, "account": name, "email": rec.get("email"), "priority": accounts.priority(config, p, name),
             "share": p.shares(name) if p.kind == "cli" else None}
+    info["plan"], info["plan_set_by_you"] = account_plan(config, p, name, rec)
     quota = status.get(f"quota|{cand.key}")
     if quota is None and probe:
         quota = routing.check_quota(config, cand) and status.get(f"quota|{cand.key}")
@@ -378,7 +466,32 @@ def account_state(config, state, p, name, rec, probe):
     return info
 
 
+def account_plan(config, p, name, rec):
+    """(subscription, set_by_you): what the platform reports (cached by the TTL rule; "" = it
+    doesn't tell), else what the user gave with `foreman account plan`."""
+    if p.kind == "api":
+        return (rec["plan"], True) if rec.get("plan") else ("API (pay as you go)", False)
+    key = f"plan|{p.name}/{name}"
+    found = status.get(key)
+    if found is None:
+        found = status.put(key, p.plan(name) or "", config)
+    if found:
+        return found, False
+    return rec.get("plan"), bool(rec.get("plan"))
+
+
+def _plan_text(a):
+    if not a.get("plan"):
+        return "plan ?"
+    return f"plan {a['plan']}" + (" (set by you)" if a.get("plan_set_by_you") else "")
+
+
+def _token_range(values):
+    return f"{values[0]:,}–{values[1]:,}"
+
+
 def cmd_status(args):
+    from fm import forecast
     config, providers = setup()
     state = store.load_state()
     if args.refresh:
@@ -401,6 +514,25 @@ def cmd_status(args):
             if not rec.get("email") and p.kind == "cli":
                 rec = dict(rec, email=accounts.remember_identity(config, p, name))   # read locally, no request
             out.append(account_state(config, state, p, name, rec, args.quota or args.refresh))
+    measured = [a for a in out if a.get("quota") or a.get("balance")]
+    if measured:
+        settings = forecast.settings(config)
+        windows = store.read_json(store.DATA_DIR / "quota-windows.json", {})
+        needed = {(a["provider"], a["account"]) for a in measured if a.get("balance") or any(
+            len(series["points"]) > settings["min_samples"]
+            for series in windows.get(f"{a['provider']}/{a['account']}", {}).values())}
+        usage = {}
+        if needed:
+            for at, row in runner.usage_since(store.now() - timedelta(days=settings["lookback_days"]), needed):
+                usage.setdefault((row["provider"], row["account"]), []).append((at, row))
+        for a in measured:
+            provider = providers[a["provider"]]
+            recent = usage.get((provider.name, a["account"]), [])
+            series = windows.get(f"{provider.name}/{a['account']}", {})
+            for q in a.get("quota") or []:
+                q["token_estimate"] = forecast.subscription(config, provider, q, series.get(q["scope"] + "|" + q["label"]), recent)
+            if a.get("balance"):
+                a["balance"]["token_estimates"] = forecast.api_balance(config, a["balance"]["left"], recent)
     if args.json:
         print(json.dumps({"host": host, "accounts": out, "paused": state.get("paused", [])}, indent=1,
                          ensure_ascii=False, default=str))
@@ -417,11 +549,19 @@ def cmd_status(args):
             continue
         flag = "READY" if a["ready"] else f"NO: {a['why_not']}"
         login = "signed in" if a["signed_in"] else "NOT signed in"
-        print(f"  {accounts.shown(a['account']):<8} {a.get('email') or '-':<30} prio {a['priority']:<2} {login:<14} {flag}")
+        print(f"  {accounts.shown(a['account']):<8} {a.get('email') or '-':<30} {_plan_text(a):<22} prio {a['priority']:<2} "
+              f"{login:<14} {flag}")
         if a.get("quota"):
             print("     quota left: " + "  ·  ".join(
                 f"{q['label']} {q['left']:.0f}%" + (f" (resets {q['reset'][5:16].replace('T', ' ')})" if q.get('reset') else "")
                 for q in a["quota"]))
+            for q in a["quota"]:
+                estimate = q.get("token_estimate")
+                if estimate:
+                    print(f"     {q['label']} estimated tokens: {_token_range(estimate['remaining_tokens'])} left / "
+                          f"{_token_range(estimate['total_tokens'])} total ({estimate['samples']} observed intervals)")
+                elif args.quota:
+                    print(f"     {q['label']} token estimate unavailable: insufficient comparable observations")
         for c in a["cooldowns"]:
             print(f"     cooling: {c['scope']} until {c['until'][5:16].replace('T', ' ')} ({c['reason']})"
                   + (" · due for a re-check" if c["check_due"] else ""))
@@ -439,6 +579,9 @@ def cmd_status(args):
         if a.get("balance"):
             b = a["balance"]
             print(f"     balance: ~${b['left']:.2f} left of ${b['stated']:.2f} (spent ~${b['spent']:.2f})")
+            for model, estimate in b["token_estimates"].items():
+                print(f"     {model} estimated tokens: {_token_range(estimate['remaining_tokens'])} left; "
+                      f"{_token_range(estimate['above_reserve_tokens'])} above reserve ({estimate['samples']} past calls)")
         if a.get("blocked"):
             print(f"     API blocked since {a['blocked']['at'][5:16]}: out of quota/credit, until you ask for it again")
         if a.get("share") is False:
@@ -483,7 +626,7 @@ def cmd_refresh(args):
     config, providers = setup()
     hits = req_mod.select(" ".join(args.who), config, providers)
     for p, a in hits:
-        for key in (f"catalog|{p}/{a}", f"catalog|{p}/{a}:agy", f"quota|{p}/{a}", f"login|{p}/{a}"):
+        for key in (f"catalog|{p}/{a}", f"catalog|{p}/{a}:agy", f"windows|{p}/{a}", f"quota|{p}/{a}", f"login|{p}/{a}", f"plan|{p}/{a}"):
             status.remove(key)
     print("refreshed: " + (", ".join(f"{p}/{accounts.shown(a)}" for p, a in hits) or "nothing matched"))
 
@@ -504,11 +647,14 @@ def tier_entries(text, tier, config, providers):
             if not spec.get("provider"):
                 die(f"'{item}' names no platform, API or model foreman knows (see `foreman models`)")
             p = providers[spec["provider"]]
-            entry = {"use": p.name, "model": spec.get("family") or p.settings.get("default_model"),
+            entry = {"platform": p.name, "model": spec.get("family") or p.settings.get("default_model"),
                      "effort": spec.get("effort") or (config.get("tier_default_effort") or {}).get(tier, "high"),
                      "priority": prio}
             if spec.get("version"):
                 entry["version"] = spec["version"]
+            named = set(re.findall(r"[a-z0-9-]+", item.lower())) & ({p.name} | set(p.aliases))
+            if spec.get("family") and not named and p.kind == "cli" and not spec.get("accounts"):
+                entry.pop("platform")             # "sonnet": where it is native (others after it)
             if spec.get("accounts"):
                 entry["accounts"] = spec["accounts"]
             if spec.get("self"):
@@ -569,6 +715,13 @@ def approval_chain(text, config, providers):
         part = re.sub(r"\s*(来审批|来审核|来审|审批|审核|审|review)$", "", part).strip()
         if not part:
             continue
+        if part.startswith(("panel:", "review:")):
+            kind, group = part.split(":", 1)
+            section = "panels" if kind == "panel" else "reviews"
+            if group not in config[section]:
+                die(f"unknown {kind} group: {group}")
+            chain.append(part)
+            continue
         literal = re.match(r"^(model|self):\s*(.*)$", part, re.I)
         if literal:
             kind, rest = literal.group(1).lower(), literal.group(2).strip()
@@ -616,7 +769,7 @@ def consult_chain(text):
         return ["none"]
     config, providers = setup()
     chain = approval_chain(text, config, providers)
-    bad = [c for c in chain if c in ("auto", "rules", "allow", "deny")]
+    bad = [c for c in chain if c in ("auto", "rules", "allow", "deny") or c.startswith("review:")]
     if bad:
         die(f"{', '.join(bad)} can't answer questions; use model:<request>, host, self[:model] or none")
     return chain
@@ -659,18 +812,7 @@ def cmd_usage(args):
     config, providers = setup()
     picked = set(req_mod.select(" ".join(args.who), config, providers)) if args.who else None
     rows = {}
-    try:
-        lines = runner.USAGE_FILE.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        lines = []
-    for line in lines:
-        try:
-            u = json.loads(line)
-        except ValueError:
-            continue
-        at = store.parse_time(u["at"])
-        if at < cut or (picked is not None and (u["provider"], u["account"]) not in picked):
-            continue
+    for at, u in runner.usage_since(cut, picked):
         key = ((at.strftime(fmt),) if fmt else ()) + tuple(str(u.get(b) or "?") for b in by)
         r = rows.setdefault(key, {"runs": 0, "in": 0, "cached": 0, "out": 0, "usd": 0.0, "billed": 0.0, "secs": 0.0})
         tk = u.get("tokens") or {}
@@ -795,8 +937,10 @@ def cmd_account(args):
         for p in providers.values():
             if args.provider and p.name != args.provider:
                 continue
-            print(f"{p.name}: " + "  >  ".join(f"{accounts.label(n, r)}[{accounts.priority(config, p, n)}]"
-                                              for n, r in accounts.accounts(config, p)))
+            print(f"{p.name}: " + "  >  ".join(
+                f"{accounts.label(n, r)}[{accounts.priority(config, p, n)}]"
+                + (f" {plan}" if (plan := account_plan(config, p, n, r)[0]) else "")
+                for n, r in accounts.accounts(config, p)))
         return
     if not args.provider:
         die(f"account {args.action}: name the provider, e.g. `foreman account {args.action} agy b`")
@@ -861,6 +1005,21 @@ def cmd_account(args):
                             .__setitem__("share", on))
         print(f"{p.name}/{name}: " + ("shares the main setup (never sign-in or conversations)" if on else
                                      "fully separate folder; entries already linked stay until removed by hand"))
+        return
+    if args.action == "plan":
+        text = " ".join(args.rest[1:]).strip()
+        def change(c):
+            rec = c.setdefault("accounts", {}).setdefault(p.name, {}).setdefault(name, {})
+            if text and text not in ("-", "unset", "reset"):
+                rec["plan"] = text
+            else:
+                rec.pop("plan", None)
+        store.update_config(change)
+        status.drop(f"plan|{p.name}/{name}")
+        found = p.plan(name) if p.kind == "cli" else None
+        print(f"{p.name}/{name} plan: " + (f"{text} (used when the platform doesn't report one"
+                                           + (f"; it reports {found}, which wins)" if found else ")")
+                                           if text and text not in ("-", "unset", "reset") else "cleared"))
         return
     if args.action == "label":
         email = args.rest[1] if len(args.rest) > 1 else None
@@ -934,7 +1093,7 @@ def cmd_decide(args):
 # ---------------------------------------------------------------- pause / clear
 
 def _targets(words):
-    """Pause / clear targets: the accounts the words select ("agy c", "gglianyue", "gemini api"), or,
+    """Pause / clear targets: the accounts the words select ("agy c", "alex.smith", "gemini api"), or,
     when they select no account, the words themselves (a model family such as "carbon")."""
     config, providers = setup()
     families = set(req_mod.family_words(providers))
@@ -1019,6 +1178,7 @@ def cmd_migrate(args):
 def main():
     ap = argparse.ArgumentParser(prog="foreman", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    operations.register(sub)
 
     r = sub.add_parser("run", help="run a task (by tier, or on what --use / -a names)")
     r.add_argument("prompt", nargs="*")
@@ -1028,6 +1188,7 @@ def main():
     r.add_argument("-m", "--model", help="family (newest) or exact id")
     r.add_argument("--account", help="account name/email (fuzzy; comma list)")
     r.add_argument("--exact-model", action="store_true")
+    r.add_argument("--model-version", help="pin the named model family to this version")
     r.add_argument("-e", "--effort")
     r.add_argument("--mode", default="write", choices=["read", "write", "full"])
     r.add_argument("-C", "--cd", default=os.getcwd())
@@ -1041,6 +1202,10 @@ def main():
     r.add_argument("--exclude", help="comma list of providers / provider/account / models to skip")
     r.add_argument("--user-asked", action="store_true", help="required for a named API run")
     r.add_argument("--oneshot", action="store_true", help="APIs: one text answer, no tools")
+    r.add_argument("--role-input", action="store_true", help=argparse.SUPPRESS)
+    r.add_argument("--context-input", action="store_true", help=argparse.SUPPRESS)
+    r.add_argument("--supervise", action=argparse.BooleanOptionalAction, default=None)
+    readable.arguments(r)
     r.add_argument("--approve", help="approval chain for this run, e.g. rules,model:sol,host (default: config "
                                      "approval.chain); approvers: rules auto allow deny host model:<request>")
     r.add_argument("--isolate", choices=["worktree", "copy"], help="run in its own git worktree/branch or a copy")
@@ -1064,6 +1229,8 @@ def main():
     sd.add_argument("--mode", choices=["read", "write", "full"])
     sd.add_argument("--timeout", type=int, default=1800)
     sd.add_argument("--quiet", action="store_true")
+    readable.arguments(sd)
+    sd.add_argument("--supervise", action=argparse.BooleanOptionalAction, default=None)
     sd.add_argument("--approve", help="approval chain for this turn (default: the conversation's)")
     sd.add_argument("--consult", help="who answers its questions from now on (default: the conversation's)")
     sd.add_argument("--now", action="store_true", help="the conversation is running: interrupt its current turn "
@@ -1090,11 +1257,15 @@ def main():
 
     sh = sub.add_parser("show", help="read a conversation (every turn: request, steps, answer)")
     sh.add_argument("name")
+    sh.add_argument("--dialogue", action="store_true", help="show the public conversation including child tasks")
     sh.set_defaults(fn=cmd_show)
     w = sub.add_parser("watch", help="live progress of a run")
     w.add_argument("name")
     w.add_argument("-f", "--follow", action="store_true")
     w.add_argument("-n", "--lines", type=int, default=20)
+    w.add_argument("--dialogue", action="store_true", help="follow full public messages of this task and its children")
+    w.add_argument("--json", action="store_true", help="stream public events with parent, member and cursor")
+    w.add_argument("--after", type=int, help="resume after a byte cursor from --json")
     w.set_defaults(fn=cmd_watch)
     ss = sub.add_parser("sessions", help="recent conversations")
     ss.add_argument("--limit", type=int, default=20)
@@ -1152,8 +1323,8 @@ def main():
     t = sub.add_parser("tiers", help="the routing table per tier")
     t.set_defaults(fn=cmd_tiers)
 
-    ac = sub.add_parser("account", help="list | add | login | remove | order | priority | label | share")
-    ac.add_argument("action", choices=["list", "add", "login", "remove", "order", "priority", "label", "share"])
+    ac = sub.add_parser("account", help="list | add | login | remove | order | priority | label | plan | share")
+    ac.add_argument("action", choices=["list", "add", "login", "remove", "order", "priority", "label", "plan", "share"])
     ac.add_argument("provider", nargs="?")
     ac.add_argument("rest", nargs="*")
     ac.set_defaults(fn=cmd_account)
@@ -1188,6 +1359,8 @@ def main():
             setattr(args, field, (getattr(args, field) or []) + extra)
         else:
             ap.error(f"unrecognized arguments: {' '.join(extra)}")
+    if getattr(args, "name", None):
+        activity.name(args.name)
     if getattr(args, "cd", None):                   # project settings of the folder the run works in
         store.START[0] = Path(args.cd).expanduser()
     elif args.cmd == "send":
@@ -1196,7 +1369,10 @@ def main():
         # in a worktree or copy elsewhere).
         if rec.get("home_folder") or rec.get("cd"):
             store.START[0] = Path(rec.get("home_folder") or rec["cd"])
-    args.fn(args)
+    try:
+        args.fn(args)
+    except (ValueError, OSError) as exc:
+        die(str(exc))
 
 
 if __name__ == "__main__":

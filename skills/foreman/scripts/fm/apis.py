@@ -53,7 +53,7 @@ def record_spend(api, account, cost):
     return store.update_state(change)
 
 
-def estimate_cost(config, model, tokens):
+def estimate_cost(config, model, tokens, *, allow_fallback=True):
     """USD from token counts {input, cached_input, output}; a newer version of a priced family
     costs what its family does until prices are updated; unknown models cost the fallback."""
     if not tokens:
@@ -61,7 +61,9 @@ def estimate_cost(config, model, tokens):
     prices = config.get("prices", {})
     fams = models.families_of(model)
     price = prices.get(model) or next((v for k, v in prices.items() if models.families_of(k) & fams), None) \
-        or config.get("fallback_price")
+        or (config.get("fallback_price") if allow_fallback else None)
+    if not price:
+        return None
     inp, cached, out = price
     fresh = max(0, tokens["input"] - tokens["cached_input"])
     mult_in, mult_out = (2.0, 1.5) if model.startswith("gpt-") and tokens["input"] > LONG_CONTEXT else (1.0, 1.0)

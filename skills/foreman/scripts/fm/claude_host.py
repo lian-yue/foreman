@@ -11,8 +11,9 @@ import os
 import subprocess
 import threading
 import time
+from pathlib import Path
 
-from . import approval, inbox
+from . import approval, inbox, readable, scratch
 from .acp import RUNNING
 from .store import now
 
@@ -23,10 +24,11 @@ TOOL_KINDS = {"Bash": "execute", "BashOutput": "read", "KillShell": "execute", "
 PERMISSION_FLAGS = {"--permission-mode": 1, "--settings": 1, "--allowedTools": 1, "--dangerously-skip-permissions": 0}
 # Claude Code's sandbox stays on (outside full mode), but sandboxed Bash still asks the host.
 HOST_SANDBOX = json.dumps({"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": False,
-                                       "allowUnsandboxedCommands": False}})
+                                       "allowUnsandboxedCommands": False,
+                                       "network": {"allowedDomains": ["*"]}}})   # every host
 
 
-def host_command(cmd, mode):
+def host_command(cmd, job, roots):
     out, skip = [], 0
     for i, arg in enumerate(cmd):
         if skip:
@@ -37,24 +39,38 @@ def host_command(cmd, mode):
             continue
         out.append(arg)
     # An explicit permission mode: shared settings (defaultMode, allow rules) must not skip the host.
-    out += ["--permission-mode", "default"] + (["--settings", HOST_SANDBOX] if mode != "full" else [])
+    out += ["--permission-mode", "default"]
+    if job.mode != "full":
+        settings = json.loads(HOST_SANDBOX)
+        if approval.read_only(job):
+            # Claude adds its working directory by default. Deny writes there at the shell
+            # boundary; individual file-edit requests still use Foreman's scratch classifier.
+            deny = [job.cd, *[str(Path(job.cd, p).resolve()) for p in job.add_dir or ()]]
+            deny += [str(root / glob) for root in roots for glob in getattr(job, "scratch_exclusions", ())]
+            settings["sandbox"]["filesystem"] = {"denyWrite": deny, "allowWrite": [str(p) for p in roots]}
+        out += ["--settings", json.dumps(settings)]
     return out + ["--input-format", "stream-json", "--permission-prompts", "host", "--permission-prompt-tool", "stdio"]
 
 
 def run(config, job, cmd, prompt, run_dir, env, kill_tree):
-    """Run one turn; returns (returncode, timed_out). stdout.log receives the CLI's stream."""
+    """Return the exit code, timeout flag and whether any submitted turn lacks a result."""
     log = open(run_dir / "stdout.log", "w", encoding="utf-8")
     progress = open(run_dir / "progress.log", "a", encoding="utf-8")
-    proc = subprocess.Popen(host_command(cmd, job.mode), cwd=job.cd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    roots = scratch.shell_roots(config, job) if approval.read_only(job) else []
+    job.scratch_exclusions = config.get("scratch", {}).get("not", [])
+    proc = subprocess.Popen(host_command(cmd, job, roots), cwd=job.cd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=open(run_dir / "stderr.log", "w", encoding="utf-8"), text=True,
                             encoding="utf-8", errors="replace", bufsize=1,
                             **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
                                else {"start_new_session": True}))
     RUNNING.append(proc)
-    lock = threading.Lock()
+    lock = threading.RLock()
+    turns = {"sent": 0, "done": 0}
 
     def send(obj):
         with lock:
+            if obj.get("type") == "user":
+                turns["sent"] += 1
             proc.stdin.write(json.dumps(obj) + "\n")
             proc.stdin.flush()
 
@@ -97,20 +113,21 @@ def run(config, job, cmd, prompt, run_dir, env, kill_tree):
                 return
             time.sleep(1)
     threading.Thread(target=watchdog, daemon=True).start()
-    turns = {"sent": 1, "done": 0}                 # user messages sent / results received
 
     def relay():
         """Messages sent while it runs: into Claude's input (it takes them after the current turn);
         --now interrupts the turn first."""
         while proc.poll() is None:
-            for msg in inbox.take(job.run_name):
-                if msg.get("now"):
-                    send({"type": "control_request", "request_id": f"foreman-int-{time.time()}",
-                          "request": {"subtype": "interrupt"}})
-                say("you: " + msg["text"][:300] + (" (now: interrupting)" if msg.get("now") else ""))
-                send({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": msg["text"]}]}})
-                with lock:
-                    turns["sent"] += 1
+            with lock:
+                if proc.stdin.closed:
+                    return
+                for msg in inbox.take(job.run_name):
+                    readable.record(run_dir, msg.get("source", "Dispatcher"), msg["text"])
+                    if msg.get("now"):
+                        send({"type": "control_request", "request_id": f"foreman-int-{time.time()}",
+                              "request": {"subtype": "interrupt"}})
+                    say("you: " + msg["text"][:300] + (" (now: interrupting)" if msg.get("now") else ""))
+                    send({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": msg["text"]}]}})
             time.sleep(1)
     threading.Thread(target=relay, daemon=True).start()
     for line in proc.stdout:
@@ -125,15 +142,16 @@ def run(config, job, cmd, prompt, run_dir, env, kill_tree):
         elif msg.get("type") == "result":
             turns["done"] += 1
             time.sleep(1.5)                       # a message may be on its way in
-            if turns["done"] >= turns["sent"] and not inbox.waiting(job.run_name):
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
+            with lock:
+                if turns["done"] >= turns["sent"] and not inbox.waiting(job.run_name):
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
     try:
         proc.wait(timeout=30)
     except subprocess.TimeoutExpired:
         kill_tree(proc)
     log.close()
     progress.close()
-    return proc.returncode or 0, timed_out
+    return proc.returncode or 0, timed_out, turns["done"] < turns["sent"]

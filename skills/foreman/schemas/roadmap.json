@@ -1,0 +1,39 @@
+{
+  "type": "object",
+  "properties": {
+    "basis": {
+      "type": "string"
+    },
+    "milestones": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "type": "string"
+              },
+              "settled_by": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome",
+              "settled_by"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      }
+    }
+  },
+  "required": [
+    "basis",
+    "milestones"
+  ],
+  "additionalProperties": false
+}

@@ -42,19 +42,24 @@ class Candidate:
 
 
 def tier_candidates(config, providers, tier):
+    """A tier's entries (members.py: platform optional, native first) as candidates; rank =
+    (entry priority, native 0 / other platform 1, account priority)."""
+    from . import members
     out = []
     for entry in config["tiers"].get(tier, []):
-        prio = int(entry.get("priority", 1))
-        p = providers.get(entry["use"])
-        if prio <= 0 or p is None or not p.enabled:
-            continue
+        if "use" in entry:
+            raise ValueError(f"tiers.{tier}: 'use' is now 'platform' (or leave it out to run where the model is native)")
         only = entry.get("accounts")
-        for name, rec in accounts.accounts(config, p):
-            if only and name not in only:
+        for seat in members.seats(config, providers, [entry]):
+            p = seat.provider
+            if not p.enabled:
                 continue
-            out.append(Candidate(p, name, entry["model"], entry.get("effort", "high"),
-                                 (prio, accounts.priority(config, p, name)), exact=bool(entry.get("exact")),
-                                 version=entry.get("version")))
+            for name, rec in accounts.accounts(config, p):
+                if only and name not in only:
+                    continue
+                out.append(Candidate(p, name, seat.model, seat.effort,
+                                     seat.rank + (accounts.priority(config, p, name),), exact=bool(entry.get("exact")),
+                                     version=seat.version))
     return out
 
 
@@ -116,11 +121,14 @@ def signed_in(config, cand):
 
 
 def check_quota(config, cand):
-    """Read the quota (agy: a free live probe; Codex: what its last run recorded), cache it by the TTL
+    """Read the account's reported quota, cache it by the TTL
     rule, and turn empty buckets into cooldowns / lift cooldowns whose bucket came back."""
     rows = cand.provider.quota(cand.account)
-    if rows is None:
+    if not rows:
+        status.put(f"quota|{cand.key}", [], config)
         return None
+    from . import forecast
+    forecast.observe(config, cand, rows)
     resets = [r["reset"] for r in rows if r.get("reset")]
     status.put(f"quota|{cand.key}", [dict(r, reset=store.stamp(r["reset"]) if r.get("reset") else None) for r in rows],
                config, resets)
@@ -129,7 +137,9 @@ def check_quota(config, cand):
         if r["left"] <= 0:
             empty.setdefault(r["scope"], []).append(r.get("reset"))
     for scope, value, _ in status.cooldowns(cand.key):
-        if scope not in empty:
+        # A model's own limit (family:X) isn't among the probe's buckets: only a task can check it,
+        # once per TTL (unavailable() lets one through when it is due).
+        if scope not in empty and not scope.startswith("family:"):
             status.remove(status.cooldown_key(cand.key, scope))        # came back (maybe early)
     for scope, resets in empty.items():
         # Every empty bucket of the scope must be back: the latest reset; unknown -> default hours.
