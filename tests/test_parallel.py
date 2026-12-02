@@ -74,7 +74,7 @@ class ParallelWork(unittest.TestCase):
             answer=workflow.execute(self.config,{},job,"work","medium","write",lambda event,_:events.append(event))
         self.assertEqual([r["result"] for r in answer["results"]],["first","second","join"])
 
-    def test_default_listing_only_reads_stale_snapshot(self):
+    def test_explicit_cached_listing_only_reads_stale_snapshot(self):
         import foreman
         from fm.providers import all_providers
         providers=all_providers(self.config)
@@ -83,7 +83,7 @@ class ParallelWork(unittest.TestCase):
         with patch.object(p,"installed",return_value=True), patch.object(p,"quota",side_effect=AssertionError), \
              patch.object(p,"plan",side_effect=AssertionError), patch.object(p,"saved_login",side_effect=AssertionError), \
              patch.object(foreman.status,"snapshot",return_value=snap) as load:
-            _,_,_,rows=foreman.account_rows(self.config,providers,{("agy","main")})
+            _,_,_,rows=foreman.account_rows(self.config,providers,{("agy","main")}, cached=True)
         self.assertTrue(rows[0]["signed_in"])
         self.assertIn("login",rows[0]["stale"])
         self.assertEqual(load.call_count,1)

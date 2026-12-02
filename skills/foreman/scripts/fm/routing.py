@@ -103,8 +103,11 @@ def unavailable(config, state, cand, model_id=None, *, snapshot=None):
         return "not signed in"
     scopes = p.quota_scopes(model_id) if model_id else ["all"]
     live = [(sc, v, due) for sc, v, due in status.cooldowns(cand.key, snapshot) if sc in scopes]
-    if snapshot is None and any(due for _, _, due in live) and getattr(p, "free_probe", False):
-        check_quota(config, cand)                  # one probe; it lifts or renews every scope
+    cached_quota, quota_fresh = (status.get("quota|" + cand.key, include_stale=True)
+                                 if snapshot is None and model_id and getattr(p, "free_probe", False) else (None, True))
+    if snapshot is None and getattr(p, "free_probe", False) and (
+            any(due for _, _, due in live) or (cached_quota is not None and not quota_fresh)):
+        check_quota(config, cand, signal="cooldown due" if any(due for _, _, due in live) else None)
         live = [(sc, v, due) for sc, v, due in status.cooldowns(cand.key) if sc in scopes]
     for scope, value, due in live:
         if not due:
@@ -114,15 +117,21 @@ def unavailable(config, state, cand, model_id=None, *, snapshot=None):
     return None
 
 
-def signed_in(config, cand):
+def signed_in(config, cand, *, force=False):
     key = f"login|{cand.key}"
-    hit = status.get(key)
-    if hit is None:
-        hit = status.put(key, bool(cand.provider.signed_in(cand.account)), config)
-    return hit
+    return status.measured(key, config, lambda: cand.provider.signed_in(cand.account), force=force)
 
 
-def check_quota(config, cand):
+def check_quota(config, cand, *, force=False, signal=None):
+    key = "quota|" + cand.key
+    with status.probe(key, force=force, signal=signal, retry_seconds=config["quota_recheck"]["retry_seconds"]) as owner:
+        if owner:
+            return _read_quota(config, cand)
+        cached = status.get(key)
+        return [dict(row, reset=store.parse_time(row.get("reset"))) for row in cached] if cached else None
+
+
+def _read_quota(config, cand):
     """Read the account's reported quota, cache it by the TTL
     rule, and turn empty buckets into cooldowns / lift cooldowns whose bucket came back."""
     rows = cand.provider.quota(cand.account)
@@ -130,19 +139,31 @@ def check_quota(config, cand):
         if rows is not None:
             status.put(f"quota|{cand.key}", [], config)
         return None
+    return observe_quota(config, cand, rows)
+
+
+def observe_quota(config, cand, rows, *, notification=False):
+    """Apply a measured snapshot from either a probe or a native provider notification."""
+    resets = [r["reset"] for r in rows if r.get("reset")]
+    measured = min((store.parse_time(r["observed_at"]) for r in rows if r.get("observed_at")), default=None)
+    key = f"quota|{cand.key}"
+    values = [dict(r, reset=store.stamp(r["reset"]) if r.get("reset") else None) for r in rows]
+    if notification and values == status.get(key):
+        return rows
+    status.put(key, values, config, resets, checked=measured)
+    if measured and measured + status.ttl(config) <= store.now():
+        return None
     from . import forecast
     forecast.observe(config, cand, rows)
-    resets = [r["reset"] for r in rows if r.get("reset")]
-    status.put(f"quota|{cand.key}", [dict(r, reset=store.stamp(r["reset"]) if r.get("reset") else None) for r in rows],
-               config, resets)
     empty = {}                                   # scope -> resets of its empty buckets
     for r in rows:
         if r["left"] <= 0:
             empty.setdefault(r["scope"], []).append(r.get("reset"))
+    reported = {r["scope"] for r in rows}
     for scope, value, _ in status.cooldowns(cand.key):
         # A model's own limit (family:X) isn't among the probe's buckets: only a task can check it,
         # once per TTL (unavailable() lets one through when it is due).
-        if scope not in empty and not scope.startswith("family:"):
+        if scope not in empty and (scope in reported or (scope == "all" and not value.get("observed"))):
             status.remove(status.cooldown_key(cand.key, scope))        # came back (maybe early)
     for scope, resets in empty.items():
         # Every empty bucket of the scope must be back: the latest reset; unknown -> default hours.
@@ -150,7 +171,7 @@ def check_quota(config, cand):
             until = max(resets) + status.RESET_GRACE
         else:
             until = store.now() + timedelta(hours=float(config.get("quota_cooldown_hours", 24)))
-        status.set_cooldown(config, cand.key, scope, until, "quota empty (probe)")
+        status.set_cooldown(config, cand.key, scope, until, "quota empty (probe)", observed=True)
     return rows
 
 

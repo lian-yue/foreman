@@ -339,6 +339,10 @@ class Decisions(unittest.TestCase):
                 self.assertTrue(scratch.permits_all(self.config, self.job, paths, allow_review=True))
                 self.assertTrue(scratch.permits(self.config, self.job, root / "products/subdir/other"))
                 self.assertEqual(ask.call_count, 1)
+                (root / "products/output.bin").write_bytes(b"normal churn")
+                self.assertTrue(scratch.permits(self.config, self.job, paths[0]))
+                (root / "products/README.md").write_text("Permanent project documents; preserve.")
+                self.assertFalse(scratch.permits(self.config, self.job, paths[0]))
             self.config["scratch"]["not"].append("products/**")
             self.assertFalse(scratch.permits(self.config, self.job, paths[0]))
             self.assertFalse(scratch.permits(self.config, self.job, root / ".git/config"))
@@ -401,7 +405,7 @@ class LiveConversation(unittest.TestCase):
                     home = directory / "home"
                     (home / "cache").mkdir(parents=True)
                     (home / "cache/status.json").write_text(json.dumps({f"login|{platform}/main":
-                        {"value":True, "expires":"2099-01-01T00:00:00+00:00"}}))
+                        {"value":True, "checked":store.stamp(store.now()),"expires":"2099-01-01T00:00:00+00:00"}}))
                     env = {"PATH":str(directory) + os.pathsep + os.defpath, "FOREMAN_HOME":str(home),
                            "FOREMAN_HOST":"test", "PYTHONDONTWRITEBYTECODE":"1", "RELEASE":str(directory / "release")}
                     cli = [sys.executable, "-B", str(SCRIPTS / "foreman.py")]
@@ -536,7 +540,7 @@ class BackendOutcomes(unittest.TestCase):
         tool.write_text("#!" + sys.executable + "\n" + STREAM_PROVIDER)
         tool.chmod(0o755)
         (self.home / "cache/status.json").write_text(json.dumps({f"login|{platform}/main":
-            {"value":True,"expires":"2099-01-01T00:00:00+00:00"}}))
+            {"value":True,"checked":store.stamp(store.now()),"expires":"2099-01-01T00:00:00+00:00"}}))
         return self.cli("run", "--name", case, "-a", platform, "-m", "example", "--exact-model",
                         "--mode", "read", "--approve", "rules,deny", "--no-supervise", "--quiet", "Inspect the outline")
 

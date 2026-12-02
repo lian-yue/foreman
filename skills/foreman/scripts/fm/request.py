@@ -103,19 +103,34 @@ def _config_for(providers):
 
 
 def _family_vendors(providers):
-    """{family word: {vendor}} from the cached catalogs (stale is fine for reading words)."""
-    out = {}
-    from .catalog import cached_ids, catalog
+    """Discover families from fresh per-account catalogs, refreshing expired observations in parallel."""
+    from .catalog import catalog
+    from . import status
     config = _config_for(providers)
-    def get_ids(p):
-        ids = cached_ids(p)
-        if not ids and p.enabled and (p.kind == "api" or p.installed()):
-            try:                                   # no list cached yet: read one (cached for the TTL)
-                ids = catalog(config, p)
-            except (RuntimeError, ValueError, OSError):
-                ids = []
-        return p, ids
-    for p, ids in parallel.batch(providers.values(), get_ids, parallel.limits(config)["models"]):
+    out, cached, lists, pending = {}, status.snapshot(), [], []
+    for p in providers.values():
+        current, expired = [], []
+        for name, _ in accounts.accounts(config, p):
+            entry = cached.get(f"catalog|{p.name}/{name}")
+            if entry and status.fresh(entry):
+                current.extend(entry["value"])
+            elif entry:
+                expired.append(name)
+        lists.append((p, current))
+        if p.enabled and (p.kind == "api" or p.installed()):
+            if expired:
+                pending.extend((p, name) for name in expired)
+            elif not current:
+                pending.append((p, None))
+    def fetch(item):
+        p, name = item
+        try:
+            return p, catalog(config, p, name)
+        except (RuntimeError, ValueError, OSError):
+            return p, []
+    if pending:
+        lists.extend(parallel.batch(pending, fetch, parallel.limits(config)["models"]))
+    for p, ids in lists:
         for mid in ids:
             for fam in models.families_of(mid):
                 out.setdefault(fam, set()).add(models.vendor_of(mid, p.vendor))

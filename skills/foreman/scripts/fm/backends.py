@@ -22,6 +22,8 @@ class Result:
         self.plain_output = ""     # stdout that wasn't JSON at all
         self.cost = None           # USD, when the agent reports it (Claude Code)
         self.tokens = None         # {input, cached_input, output}, for estimating cost (Codex)
+        self.quota_windows = None  # a provider-supplied account snapshot, when emitted during a turn
+        self.quota_notice = None   # an account-specific reason to recheck when there is no full snapshot
 
 
 def json_events(text):
@@ -443,6 +445,10 @@ def claude_parse(run_dir, res):
     for e in events:
         res.session = e.get("session_id") or res.session
         t = e.get("type")
+        if t == "rate_limit_event":
+            info = e.get("rate_limit_info") or {}
+            if isinstance(info, dict) and info.get("status") in ("allowed_warning", "rejected", "allowed"):
+                res.quota_notice = (info["status"], info.get("rateLimitType") or "all")
         if t == "assistant":
             if result is not None:
                 result = None

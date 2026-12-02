@@ -191,7 +191,9 @@ Before acting, the host states its interpretation of the goal, key constraints a
 
 Each activity type defaults to eight concurrent workers. Inspect the effective limits with `foreman concurrency`. Set `foreman concurrency subagent=16` for the current host conversation or `foreman send NAME --concurrency approval=16` for a named task and its descendants. Standalone CLI hosts can supply a stable `FOREMAN_AGENT_SCOPE`. Change `foreman config concurrency.subagent 16` for a saved default. Quorum settings remain independent.
 
-`account list` and `status` read local snapshots by default. `status --quota` fills missing or expired quota in a bounded batch; `status --refresh` refreshes the selected accounts concurrently. Account probes share a 30-second deadline.
+`account list` and `status` use fresh observations and fill missing or expired login, plan and quota fields in parallel. Use `--login`, `--plan` or `--quota` for specific fields, `--cached` for an offline view, and `--refresh` to force the selected checks. Account probes share a 30-second deadline.
+
+Metadata and decision caches expire within one hour, or earlier at a known reset plus one minute. Native quota updates, quota warnings, authentication changes and model rejections affect the corresponding account. Normal usage triggers an earlier quota check when at least ten minutes have passed and either 20 million input plus output tokens or 32 successful calls have accumulated. See `quota_recheck`. Concurrent metadata probes share work; repeated signals and temporary failures have a short backoff. Approval reuse follows the current authorization, and directory reviews track purpose markers and evidence documents. Usage ledgers remain available independently of cache expiry.
 
 ### Plans, quota windows and remaining tokens
 

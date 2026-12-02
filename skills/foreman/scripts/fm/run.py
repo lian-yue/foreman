@@ -506,6 +506,18 @@ def attempt(config, job, cand, model, effort, name, prompt):
             out.kind = "quota"                 # no short wait offered: treat as out of quota
             break
         time.sleep(wait + 1)
+    if out.kind == "setup" and errors.MODEL_RE.search(out.detail):
+        # The provider contradicted its own catalog. Correct only this account, even on resume.
+        try:
+            catalog.catalog(config, cand.provider, cand.account, signal="model-unavailable:" + model)
+        except (RuntimeError, ValueError, OSError):
+            pass  # The original rejection is returned; a failed probe leaves the old entry stale.
+    if out.kind == "ok" and cand.provider.kind == "cli" and status.get("login|" + cand.key) is not True:
+        status.put("login|" + cand.key, True, config)
+    if out.kind == "auth":
+        status.put("login|" + cand.key, False, config)
+        status.expire("plan|" + cand.key, "quota|" + cand.key, "catalog|" + cand.key, "windows|" + cand.key)
+        note_event(cand, "auth_failed", detail=out.detail[:200])
     if native and out.kind == "ok" and out.res.session:
         note_session(name, delivered_context=dict(marker, conversation=[cand.key, model, out.res.session]))
     return out
@@ -515,15 +527,21 @@ def after_quota(config, out):
     """Start the cooldown for a candidate that ran out: the probe's empty buckets when the platform
     has a free probe, else the reset time in the error (+1 min), else the default hours."""
     c = out.cand
-    if c.provider.kind == "api":
+    reset = errors.parse_reset(out.detail + "\n" + "\n".join(out.stderr.strip().splitlines()[-8:]))
+    if c.provider.kind == "api" and not (reset and reset > store.now()):
         store.update_state(lambda st: st.setdefault("api_blocked", {}).__setitem__(
             c.key, {"at": store.stamp(store.now()), "reason": out.detail[:200]}))
         return f"{c.key} blocked until the user asks for it again (or states a new balance)"
-    probed = getattr(c.provider, "free_probe", False) and routing.check_quota(config, c) is not None
-    if probed and status.cooldowns(c.key):
-        cds = status.cooldowns(c.key)
+    reported = out.res.quota_windows
+    probed = getattr(c.provider, "free_probe", False) and (
+        routing.observe_quota(config, c, reported) if reported else routing.check_quota(
+            config, c, signal="quota:" + (out.model or c.model))) is not None
+    if not getattr(c.provider, "free_probe", False):
+        status.expire("quota|" + c.key)
+    scopes = c.provider.quota_scopes(out.model) if out.model else ["all"]
+    cds = [(scope, value, due) for scope, value, due in status.cooldowns(c.key) if scope in scopes and not due]
+    if probed and cds:
         return "; ".join(f"{c.key} {s} cooling down until {v['until'][5:16].replace('T', ' ')}" for s, v, _ in cds)
-    reset = errors.parse_reset(out.detail + "\n" + "\n".join(out.stderr.strip().splitlines()[-8:]))
     if reset and reset > store.now():
         until, how = reset + status.RESET_GRACE, "reset time + 1 min"
     else:
@@ -581,9 +599,18 @@ def record_usage(config, out, name):
     with open(USAGE_FILE, "a") as f:
         store.lock_file(f)
         f.write(json.dumps(line, ensure_ascii=False) + "\n")
-    if (tk and out.kind == "ok" and getattr(out.cand.provider, "free_probe", False)
-            and status.get(f"quota|{out.cand.key}") is None):
-        routing.check_quota(config, out.cand)
+    if out.kind == "ok" and getattr(out.cand.provider, "free_probe", False):
+        if out.res.quota_windows:
+            routing.observe_quota(config, out.cand, out.res.quota_windows, notification=True)
+            return
+        if out.res.quota_notice:
+            condition, window = out.res.quota_notice
+            if condition != "allowed" or any(scope in out.cand.provider.quota_scopes(out.model)
+                                             for scope, _, _ in status.cooldowns(out.cand.key)):
+                routing.check_quota(config, out.cand, signal=f"{condition}:{window}")
+                return
+        if status.quota_activity(config, out.cand.key, (tk or {}).get("input", 0) + (tk or {}).get("output", 0)):
+            routing.check_quota(config, out.cand)
 
 
 # ---------------------------------------------------------------- the task
@@ -618,9 +645,6 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
                 if out.kind == "quota":
                     note = after_quota(config, out)
                 else:
-                    if out.kind == "auth":
-                        status.put(f"login|{cand.key}", False, config)
-                        note_event(cand, "auth_failed", detail=out.detail[:200])
                     note = out.detail
                 tried.append(f"{cand.label()}: {out.kind} -> {one_line(note, 200)}")
                 state = store.load_state()
@@ -657,6 +681,8 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
                 if out.cost:
                     apis.record_spend(cand.provider.name, cand.account, out.cost)
                 record_usage(config, out, name)
+                if out.kind == "quota":
+                    after_quota(config, out)
                 note_session(name, turns=load_sessions().get(name, {}).get("turns", 0) + 1)
                 append_transcript(name, out, prompt, mode_label)
             return out, tried
