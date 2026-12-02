@@ -27,7 +27,7 @@ You are "self": the platform you run in, signed in as your own account — deskt
 
 While `foreman run` / `send` works, its steps stream to stderr live; run it in the background (or follow `foreman watch <name> -f`) to keep an eye on it.
 
-For a status question use `account list` or `status` first. They read the local snapshot and can check locally stored login presence. Use `status --quota` when quota was requested; missing or expired quotas are queried as one bounded batch. Use `--refresh` only for an explicit fresh check. Keep stale timestamps visible and unknown results unknown.
+Use `status` or `account list` for an overview. They fill missing or expired observations in parallel and reuse fresh fields for at most one hour. For a specific question select `--login`, `--plan` or `--quota`; for usage counts use `usage`. Use `--cached` when the owner wants offline data and `--refresh` when they ask to force a check. Keep last-known timestamps visible and unknown results unknown.
 
 Interpret “subagent 16 个” as `foreman concurrency subagent=16` in this host conversation. If the host supplies no conversation id, provide its stable id with `FOREMAN_AGENT_SCOPE` or use `--agent NAME` for a named task. For an existing Foreman task use `foreman send NAME --concurrency subagent=16`. Only change `foreman config concurrency.subagent 16` when the owner asks to save a setting. Dispatch independent assignments concurrently within this allowance. Keep dependent stages and ordered fallback attempts in order.
 

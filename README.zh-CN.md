@@ -188,7 +188,9 @@ foreman account add agy d;  foreman account order agy c,main;  foreman pause agy
 
 账号、模型发现、子任务、规划、讨论、评审、审批、答疑、目录审计和监督各自的默认并发上限都是 8。用 `foreman concurrency` 查看当前值，`foreman concurrency subagent=16` 只改变当前宿主会话后续任务的上限。`foreman send NAME --concurrency approval=16` 只作用于这个任务及其后代。独立 CLI 可用 `FOREMAN_AGENT_SCOPE` 标识会话。显式要保存默认值时才用 `foreman config concurrency.subagent 16`。人数门槛和并发上限分别生效。
 
-`account list` 和 `status` 默认读本地记录。`status --quota` 批量补查缺失或过期的额度，`status --refresh` 强制并发刷新选中的账号。账号探测共用 30 秒时间预算。
+`account list` 和 `status` 先用有效记录，并发补查缺失或过期的登录、套餐和额度。只查一类用 `--login`、`--plan` 或 `--quota`；`--cached` 只读本地并标出过期项，`--refresh` 强制复查所选字段。账号探测共用 30 秒时间预算。
+
+元数据和判定缓存最长有效 1 小时。已知窗口在重置时间加 1 分钟后复查，二者取早。平台给出新窗口时直接使用；额度警告、耗尽或恢复仅复查对应账号。正常运行默认在至少 10 分钟且累计使用 2000 万输入加输出 token 或 32 次成功调用时提前复查（见 `quota_recheck`）。并发探测按键合并，重复告警和短暂失败有退避。认证或端点变化使该账号的相关记录失效，模型被拒会更新其模型表。审批随任务授权变化，目录判定随用途标记和证据文档变化；普通缓存文件增减继续复用判定。近期实耗用 `usage` 查看，持久账本不随缓存到期清空。
 
 ### 套餐、窗口与剩余 token
 

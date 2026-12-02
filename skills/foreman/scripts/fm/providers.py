@@ -233,10 +233,15 @@ def _window(label, scope, used, reset):
             reset = datetime.fromisoformat(reset.replace("Z", "+00:00"))
             if reset.tzinfo is None:
                 return None
+        elif isinstance(reset, datetime):
+            if reset.tzinfo is None:
+                return None
         elif reset is not None:
             reset = datetime.fromtimestamp(reset).astimezone()
     except (ValueError, TypeError, OSError, OverflowError):
         return None
+    if reset is not None:
+        reset = reset.astimezone()
     if reset is not None and reset <= store.now():
         return None
     return {"label": label, "scope": scope, "left": 100 - used, "reset": reset}
@@ -388,7 +393,7 @@ class Codex(Provider):
         live = _codex_metadata(self.env(account), "account/rateLimits/read")
         if isinstance(live, dict) and ("rateLimits" in live or "rateLimitsByLimitId" in live):
             limits = (live.get("rateLimitsByLimitId") or {}).get("codex") or live.get("rateLimits") or {}
-            return self._windows(limits)
+            return self.quota_windows(limits)
         sessions = self._home(account) / "sessions"
         files = sorted(sessions.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime) if sessions.is_dir() else []
         for f in reversed(files[-5:]):
@@ -409,11 +414,11 @@ class Codex(Provider):
                 except ValueError:
                     continue
                 if at is not None and at.tzinfo is not None:
-                    return [dict(r, observed_at=store.stamp(at)) for r in self._windows(snapshot)]
+                    return [dict(r, observed_at=store.stamp(at)) for r in self.quota_windows(snapshot)]
         return None
 
     @staticmethod
-    def _windows(limits):
+    def quota_windows(limits):
         rows = []
         for slot in ("primary", "secondary"):
             w = limits.get(slot)
@@ -503,9 +508,10 @@ class Claude(Provider):
         e.g. when only the desktop app is)."""
         code, out, _ = run_quiet(["claude", "auth", "status", "--json"], timeout=30, env=self.env(account))
         try:
-            return code == 0 and bool(json.loads(out).get("loggedIn"))
-        except ValueError:
-            return False
+            signed = json.loads(out).get("loggedIn")
+            return signed if type(signed) is bool and (code == 0 or not signed) else None
+        except (AttributeError, ValueError):
+            return None
 
     def catalog(self, account):
         # Claude Code takes the family aliases and resolves them to the newest model itself.
@@ -625,7 +631,9 @@ class Agy(Provider):
 
     def signed_in(self, account):
         saved = self.saved_login(account)
-        return saved if saved is not None else self.quota(account) is not None
+        if saved is not None:
+            return saved
+        return True if self.quota(account) else None
 
     def catalog(self, account):
         code, out, err = run_quiet(["agy", "models"], env=self.env(account))

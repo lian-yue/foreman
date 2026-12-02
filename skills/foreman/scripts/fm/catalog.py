@@ -22,44 +22,58 @@ def _read(provider, account):
     return provider.catalog(account)
 
 
-def catalog(config, provider, account=None, fresh=False):
+def _catalog(config, provider, account=None, fresh=False, signal=None):
     """An account's model ids (account None: the first account that answers, for listings)."""
     names = [account] if account else [n for n, _ in accounts.accounts(config, provider)]
     errors = []
     for name in names:
         key = f"catalog|{provider.name}/{name}"
-        if not fresh:
+        if not fresh and not signal:
             hit = status.get(key)
             if hit is not None:
-                return hit
-        try:
-            ids = _read(provider, name)
-        except (RuntimeError, ValueError, OSError) as e:
-            errors.append(f"{name}: {str(e)[:200]}")
-            continue
-        _note_newer(provider, ids)
-        return status.put(key, ids, config)
+                return name, hit, True
+        with status.probe(key, force=fresh, signal=signal) as owner:
+            if not owner:
+                ids = status.get(key)
+                if ids is not None:
+                    return name, ids, False
+                errors.append(f"{name}: catalog temporarily unavailable")
+                continue
+            if signal and signal.startswith("model-unavailable:"):
+                status.expire("windows|" + provider.name + "/" + name, key + ":agy")
+            try:
+                ids = _read(provider, name)
+            except (RuntimeError, ValueError, OSError) as e:
+                errors.append(f"{name}: {str(e)[:200]}")
+                continue
+            _note_newer(provider, name, ids)
+            return name, status.put(key, ids, config), False
     raise RuntimeError("; ".join(errors) or f"no {provider.name} account to list models with")
 
 
+def catalog(config, provider, account=None, fresh=False, *, signal=None):
+    return _catalog(config, provider, account, fresh, signal)[1]
+
+
 def cached_ids(provider):
-    """Every model id any account of this provider has listed (stale too): for reading requests."""
+    """Every model id in a still-valid catalog for this provider."""
     out = set()
-    for key, (ids, _) in status.entries(f"catalog|{provider.name}/"):
-        out.update(ids or [])
+    for key, (ids, valid) in status.entries(f"catalog|{provider.name}/"):
+        if valid and not key.endswith(":agy"):
+            out.update(ids or [])
     return sorted(out)
 
 
-def _note_newer(provider, ids):
+def _note_newer(provider, account, ids):
     """Remember the newest id of each family; report families whose newest changed."""
     newest = models.newest_by_family(ids, provider.vendor)
     def change(st):
-        seen = st.setdefault("newest", {}).setdefault(provider.name, {})
+        seen = st.setdefault("newest", {}).setdefault(f"{provider.name}/{account}", {})
         changed = {f: (seen.get(f), mid) for f, mid in newest.items() if seen.get(f) and seen.get(f) != mid}
         seen.update(newest)
         if changed:
             st.setdefault("newer_versions", []).extend(
-                {"provider": provider.name, "family": f, "was": a, "now": b, "at": store.stamp(store.now())}
+                {"provider": provider.name, "account": account, "family": f, "was": a, "now": b, "at": store.stamp(store.now())}
                 for f, (a, b) in changed.items())
     store.update_state(change)
 
@@ -87,9 +101,19 @@ def pick(config, provider, family, version=None, effort=None, fast=False, exact=
     if provider.name == "claude" and version:
         # Claude Code takes full ids: "opus 4.8" -> claude-opus-4-8 (its aliases are always the newest).
         return f"claude-{family.lower()}-{version.replace('.', '-')}", effort
-    for fresh in (False, True):
-        try:
-            return models.resolve(catalog(config, provider, account, fresh=fresh), family, version, effort, fast)
-        except LookupError:
-            if fresh:
-                raise
+    name, ids, cached = _catalog(config, provider, account)
+    try:
+        return models.resolve(ids, family, version, effort, fast)
+    except LookupError:
+        miss = f"catalog-miss|{provider.name}/{name}|{family}|{version}|{effort}|{fast}"
+        if not cached:
+            status.put(miss, True, config)
+            raise
+        if status.get(miss):
+            raise
+    ids = catalog(config, provider, name, fresh=True)
+    try:
+        return models.resolve(ids, family, version, effort, fast)
+    except LookupError:
+        status.put(miss, True, config)
+        raise

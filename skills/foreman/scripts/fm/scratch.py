@@ -87,6 +87,24 @@ def policy_key(config, job):
                               fixed.get("rules", []), fixed.get("requirements", {}), fixed.get("directions", [])])
 
 
+def evidence_stamp(directory, documents):
+    """Watch the directory identity and its purpose markers, ignoring routine cache-file churn."""
+    try:
+        root = directory.stat()
+        marks = {}
+        for name in sorted(set(documents) | {"AGENTS.md", "CLAUDE.md", "README.md", "README", ".gitignore", "CACHEDIR.TAG", ".git"}):
+            if Path(name).name != name:
+                return None
+            try:
+                entry = (directory / name).lstat()
+            except FileNotFoundError:
+                continue
+            marks[name] = [entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns]
+        return [root.st_dev, root.st_ino, marks]
+    except OSError:
+        return None
+
+
 def known(config, job, dirs):
     settings = config["scratch"]
     if not dirs or any(matches(d, settings["not"], job.cd) for d in dirs):
@@ -106,8 +124,10 @@ def known(config, job, dirs):
     policy = policy_key(config, job)
     for d in dirs:
         cached = status.get("scratch|" + audit.fingerprint([policy, str(d)]))
-        if cached is not None:
-            return cached
+        if isinstance(cached, dict):
+            stamp = evidence_stamp(d, cached["documents"])
+            if stamp is not None and stamp == cached["stamp"]:
+                return cached["decision"]
     return None
 
 
@@ -125,11 +145,12 @@ def classify(config, job, directories):
         policy = policy_key(config, job)
         batch = panel.review_batch(config, providers, job, "scratch", questions)
         for key, result in batch.items():
-            directory, evidence_summary = ids[key]
+            directory, evidence_summary, docs, stamp = ids[key]
             expires = None
-            if result["decision"] is not None:
+            if result["decision"] is not None and stamp is not None and stamp == evidence_stamp(directory, docs):
                 cache = dict(config, cache_ttl_minutes=settings.get("cache_minutes", config["cache_ttl_minutes"]))
-                status.put("scratch|" + audit.fingerprint([policy, str(directory)]), result["decision"], cache)
+                status.put("scratch|" + audit.fingerprint([policy, str(directory)]),
+                           {"decision": result["decision"], "documents": docs, "stamp": stamp}, cache)
                 expires = store.stamp(status.expiry(cache))
             audit.record(job, "scratch", str(directory), result, source="directory structure and documentation",
                          key=audit.fingerprint(["scratch", str(directory)]), expires=expires, evidence=evidence_summary)
@@ -148,7 +169,8 @@ def classify(config, job, directories):
             ids, questions = {}, {}
         if readable.size(evidence) <= room:
             key = str(len(ids) + 1)
-            ids[key], questions[key] = (d, evidence_summary), evidence
+            docs = [doc["name"] for doc in evidence_summary["documents"]]
+            ids[key], questions[key] = (d, evidence_summary, docs, evidence_stamp(d, docs)), evidence
     if questions:
         batches.append((ids, questions))
     parallel.batch(batches, decide_batch, parallel.limits(config, job.run_name)["scratch"])

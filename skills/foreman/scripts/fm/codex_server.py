@@ -113,6 +113,14 @@ def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
             done.set()
 
     def on_message(method, p):
+        if method == "account/rateLimits/updated":
+            from .providers import Codex
+            limits = p.get("rateLimits") or {}
+            if isinstance(limits, dict) and limits.get("limitId") in (None, "codex"):
+                rows = Codex.quota_windows(limits)
+                if rows:
+                    res.quota_windows = rows
+            return None
         if method in ("item/agentMessage/delta", "item/started", "item/completed", "error", "turn/completed"):
             if p.get("threadId") and p["threadId"] != res.session:
                 return None
