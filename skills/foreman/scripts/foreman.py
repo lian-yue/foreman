@@ -20,12 +20,13 @@ import os
 import re
 import sys
 import uuid
+import time
 from datetime import timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fm import accounts, activity, apis, catalog, operations, readable, roles, routing, status, store, supervise, workspace  # noqa: E402
+from fm import accounts, activity, apis, catalog, operations, parallel, readable, roles, routing, status, store, supervise, workspace  # noqa: E402
 from fm import request as req_mod  # noqa: E402
 from fm import run as runner  # noqa: E402
 from fm.providers import ACCOUNT_RE, MAIN, all_providers  # noqa: E402
@@ -160,6 +161,10 @@ def cmd_run(args):
     job.allow_host_account = args.role_input or args.context_input
     job.role_history = envelope.get("history", []) if args.role_input or args.context_input else []
     job.run_name = name
+    kind = (envelope.get("concurrency_kind") or parallel.role_kind(fixed.get("role", "work"))) if args.role_input else "subagent"
+    if kind not in config["concurrency"]:
+        die("unknown concurrency type")
+    parallel.set_limits(config, args.concurrency, name)
     job.live_dialogue = config["display"]["live_dialogue"]
     job.supervise = config["supervise"]["enabled"] if args.supervise is None else args.supervise
     if args.mode == "read" and args.writes:
@@ -182,13 +187,18 @@ def cmd_run(args):
     from fm import consult as consult_mod
     if consult_mod.chain_of(config, job) != ["none"]:
         prompt = f"{prompt}\n\n{consult_mod.preamble(config, job)}"
+    if not (args.role_input or args.context_input or args.understanding or args.oneshot or args.schema):
+        prompt += ("\n\nBefore using tools or starting the work, give one short public progress message in your own words "
+                   "stating the deliverable, applicable constraints and your first action. Keep the requested final answer format.")
     runner.note_session(name, approve=args.approve, writes=args.writes, cd=job.cd, add_dir=args.add_dir, consult=job.consult,
                         read_only=getattr(job, "read_only", False), home_folder=str(store.START[0].resolve()),
                         isolation=getattr(job, "isolation", None), fixed_context=fixed, role_input=args.role_input, allow_host_account=job.allow_host_account,
                         supervise=job.supervise, objective=prompt, confirmed_changes={}, delivered_context={},
-                        role_schema=(args.schema or "") if args.role_input else "")
+                        role_schema=(args.schema or "") if args.role_input else "", concurrency_kind=kind, host_scope=parallel.host())
     try:
-        with activity.live(name, not job.quiet and config["display"]["live_dialogue"]), roles.lifetime(job), supervise.monitor(config, providers, job):
+        with parallel.slot(config, name, kind, job.timeout), activity.live(name, not job.quiet and config["display"]["live_dialogue"]), roles.lifetime(job), supervise.monitor(config, providers, job):
+            if args.understanding:
+                activity.publish(name, "Understanding and next action", args.understanding)
             out, tried = runner.run_task(config, job, cands, prompt, name, quiet=args.quiet)
             activity.publish(name, "Status", out.kind if out else "No eligible candidate")
     finally:
@@ -205,6 +215,14 @@ def cmd_send(args):
     effort, folder and agent conversation."""
     config, providers = setup()
     from fm import inbox
+    changes_to_limits = getattr(args, "concurrency", None)
+    if changes_to_limits:
+        if args.name not in runner.load_sessions():
+            die(f"unknown conversation {args.name}")
+        parallel.set_limits(config, changes_to_limits, args.name)
+        if not args.prompt and not args.prompt_file and not args.requirement and not args.rules and not args.memory:
+            print(json.dumps(parallel.limits(config, args.name)))
+            return
     requested = readable.confirmations(args.requirement)
     message = runner.read_prompt(args.prompt, args.prompt_file)
     if not message and not requested:
@@ -289,7 +307,7 @@ def cmd_send(args):
     if err:
         die(err, workspace.EXIT_CONFLICT)
     try:
-        with activity.live(args.name, not job.quiet and config["display"]["live_dialogue"]), roles.lifetime(job), supervise.monitor(config, providers, job):
+        with parallel.slot(config, args.name, rec.get("concurrency_kind", "subagent"), job.timeout), activity.live(args.name, not job.quiet and config["display"]["live_dialogue"]), roles.lifetime(job), supervise.monitor(config, providers, job):
             out, tried = runner.run_task(config, job, [cand], prompt, args.name, quiet=args.quiet, follow_up=True)
             activity.publish(args.name, "Status", out.kind if out else "No eligible candidate")
     finally:
@@ -432,19 +450,20 @@ def _ago(stamp_text):
     return f"{t:%m-%d %H:%M} ({days:.0f}d ago)" if days >= 1 else f"{t:%m-%d %H:%M}"
 
 
-def account_state(config, state, p, name, rec, probe):
+def account_state(config, state, p, name, rec, snapshot, host):
     """Everything known about one account, from the cache and state (a quota probe only with
     `probe`, and only where the platform has a free one)."""
     cand = routing.Candidate(p, name, p.settings.get("default_model") or "", "high", (0, 0))
     info = {"provider": p.name, "account": name, "email": rec.get("email"), "priority": accounts.priority(config, p, name),
             "share": p.shares(name) if p.kind == "cli" else None}
-    info["plan"], info["plan_set_by_you"] = account_plan(config, p, name, rec)
-    quota = status.get(f"quota|{cand.key}")
-    if quota is None and probe:
-        quota = routing.check_quota(config, cand) and status.get(f"quota|{cand.key}")
-    info["quota"] = quota
+    key = cand.key
+    cached = {field:snapshot.get(f"{field}|{key}", {}) for field in ("plan", "quota", "login")}
+    info["checked"] = {field:entry["checked"] for field, entry in cached.items() if entry.get("checked")}
+    info["stale"] = [field for field, entry in cached.items() if entry and store.parse_time(entry["expires"]) <= store.now()]
+    info["plan"], info["plan_set_by_you"] = account_plan(config, p, name, rec, snapshot=snapshot)
+    info["quota"] = cached["quota"].get("value")
     info["paused"] = routing.paused(state, cand)
-    info["self"] = p.kind == "cli" and req_mod.is_self(config, None, p.name, name)
+    info["self"] = p.kind == "cli" and req_mod.is_self(config, {p.name:p}, p.name, name, host or "unknown")
     if p.kind == "api":
         info["signed_in"] = bool(p.key(name))
         info["blocked"] = (state.get("api_blocked") or {}).get(cand.key)
@@ -452,32 +471,87 @@ def account_state(config, state, p, name, rec, probe):
         info["balance"] = {"stated": bal[0], "spent": bal[1], "left": bal[2]} if bal else None
         info["spent_total"] = (state.get("api_spent_total") or {}).get(cand.key)
     else:
-        info["signed_in"] = routing.signed_in(config, cand)
+        info["signed_in"] = cached["login"].get("value")
     info["cooldowns"] = [{"scope": sc, "until": v["until"], "reason": v["reason"], "check_due": due}
-                         for sc, v, due in status.cooldowns(cand.key)]
+                         for sc, v, due in status.cooldowns(cand.key, snapshot)]
     info["events"] = (state.get("events") or {}).get(cand.key, {})
     max_days = p.settings.get("login_max_days") if p.kind == "cli" else None
     login = info["events"].get("login")
     if login and max_days:
         info["login_due"] = store.stamp(store.parse_time(login["at"]) + timedelta(days=max_days))
-    why = routing.unavailable(config, state, cand)
-    info["ready"] = not why and not info["self"]
+    why = routing.unavailable(config, state, cand, snapshot=snapshot)
+    info["ready"] = None if why == "login unknown" and not info["self"] else not why and not info["self"]
     info["why_not"] = "this is you (use your own subagent)" if info["self"] else why
     return info
 
 
-def account_plan(config, p, name, rec):
+def account_plan(config, p, name, rec, snapshot=None):
     """(subscription, set_by_you): what the platform reports (cached by the TTL rule; "" = it
     doesn't tell), else what the user gave with `foreman account plan`."""
     if p.kind == "api":
         return (rec["plan"], True) if rec.get("plan") else ("API (pay as you go)", False)
     key = f"plan|{p.name}/{name}"
-    found = status.get(key)
-    if found is None:
+    found = status.get(key) if snapshot is None else snapshot.get(key, {}).get("value")
+    if found is None and snapshot is None:
         found = status.put(key, p.plan(name) or "", config)
     if found:
         return found, False
     return rec.get("plan"), bool(rec.get("plan"))
+
+
+def account_rows(config, providers, selected, quota=False, refresh=False):
+    """Read the batch locally; only requested, due metadata goes to a provider."""
+    state, snapshot = store.load_state(), status.snapshot()
+    host = req_mod.host_platform()
+    jobs, placeholders = [], []
+    for p in providers.values():
+        if not any(pn == p.name for pn, _ in selected):
+            continue
+        if not p.enabled or (p.kind == "cli" and not p.installed()):
+            placeholders.append({"provider": p.name, "off": True} if not p.enabled else {"provider": p.name, "installed":False})
+        for name, rec in accounts.accounts(config, p):
+            if (p.name, name) in selected:
+                jobs.append((p, name, rec))
+    def probe(item):
+        p, name, rec = item
+        if p.kind != "cli" or not p.enabled or not p.installed():
+            return
+        cand = routing.Candidate(p, name, p.settings.get("default_model") or "", "high", (0, 0))
+        key = cand.key
+        def due(field):
+            entry = snapshot.get(field + "|" + key)
+            return not entry or store.parse_time(entry["expires"]) <= store.now()
+        live_login = False
+        if (refresh or (quota and due("quota"))) and time.monotonic() < parallel.deadline.get():
+            rows = routing.check_quota(config, cand)
+            live_login = bool(rows and p.free_probe and all(not r.get("observed_at") for r in rows))
+            if live_login:
+                status.put("login|" + key, True, config)
+        if not live_login and (refresh or ("login|" + key not in snapshot and hasattr(p, "saved_login"))):
+            saved = p.saved_login(name) if hasattr(p, "saved_login") else p.signed_in(name)
+            if saved is not None and time.monotonic() < parallel.deadline.get():
+                if not refresh and not quota:
+                    at = store.now()
+                    return ("login|" + key, {"value":saved, "checked":store.stamp(at), "expires":store.stamp(status.expiry(config))})
+                status.put("login|" + key, saved, config)
+        if refresh and time.monotonic() < parallel.deadline.get():
+            plan = p.plan(name)
+            if plan or "plan|" + key not in snapshot:
+                status.put("plan|" + key, plan or "", config)
+            if not rec.get("email"):
+                accounts.remember_identity(config, p, name)
+    due_local = any(hasattr(p, "saved_login") and f"login|{p.name}/{name}" not in snapshot for p,name,_ in jobs)
+    if refresh or quota or due_local:
+        def inspect(item):
+            try:
+                return probe(item)
+            except TimeoutError:
+                return None
+        updates = parallel.batch(jobs, inspect, parallel.limits(config)["accounts"], seconds=30)
+        if refresh or quota:
+            snapshot = status.snapshot()
+        snapshot.update(update for update in updates if update is not None)
+    return host, snapshot, placeholders, [account_state(config, state, p, n, rec, snapshot, host) for p,n,rec in jobs]
 
 
 def _plan_text(a):
@@ -494,26 +568,10 @@ def cmd_status(args):
     from fm import forecast
     config, providers = setup()
     state = store.load_state()
-    if args.refresh:
-        status.drop()
-    host = req_mod.host_platform()
-    out = []
     picked = set(req_mod.select(" ".join(args.who), config, providers))
-    for p in providers.values():
-        if not any(pn == p.name for pn, _ in picked):
-            continue
-        if not p.enabled:
-            out.append({"provider": p.name, "off": True})
-            continue
-        if p.kind == "cli" and not p.installed():
-            out.append({"provider": p.name, "installed": False})
-            continue
-        for name, rec in accounts.accounts(config, p):
-            if (p.name, name) not in picked:
-                continue
-            if not rec.get("email") and p.kind == "cli":
-                rec = dict(rec, email=accounts.remember_identity(config, p, name))   # read locally, no request
-            out.append(account_state(config, state, p, name, rec, args.quota or args.refresh))
+    host, snapshot, placeholders, rows = account_rows(config, providers, picked, args.quota, args.refresh)
+    hidden = {row["provider"] for row in placeholders}
+    out = placeholders + [r for r in rows if r["provider"] not in hidden]
     measured = [a for a in out if a.get("quota") or a.get("balance")]
     if measured:
         settings = forecast.settings(config)
@@ -547,10 +605,10 @@ def cmd_status(args):
                   + (f"  (turned off: platforms.{current}.enabled)" if a.get("off") else ""))
         if a.get("installed") is False or a.get("off"):
             continue
-        flag = "READY" if a["ready"] else f"NO: {a['why_not']}"
-        login = "signed in" if a["signed_in"] else "NOT signed in"
+        flag = "UNKNOWN" if a["ready"] is None else ("READY" if a["ready"] else f"NO: {a['why_not']}")
+        login = {True:"signed in", False:"NOT signed in", None:"login unknown"}[a["signed_in"]]
         print(f"  {accounts.shown(a['account']):<8} {a.get('email') or '-':<30} {_plan_text(a):<22} prio {a['priority']:<2} "
-              f"{login:<14} {flag}")
+              f"{login:<14} {flag}  (login checked {a['checked'].get('login', '-')})")
         if a.get("quota"):
             print("     quota left: " + "  ·  ".join(
                 f"{q['label']} {q['left']:.0f}%" + (f" (resets {q['reset'][5:16].replace('T', ' ')})" if q.get('reset') else "")
@@ -587,7 +645,9 @@ def cmd_status(args):
         if a.get("share") is False:
             print("     separate folder (share off)")
     for p in providers.values():
-        for x, y, why in accounts.duplicates(config, p):
+        if p.name not in {pn for pn, _ in picked}:
+            continue
+        for x, y, why in accounts.duplicates(config, p, snapshot):
             print(f"\n! {p.name} {x} and {y} look like the same sign-in: {why}")
     if state.get("paused"):
         print("\npaused: " + ", ".join(state["paused"]))
@@ -599,21 +659,21 @@ def cmd_status(args):
 def cmd_models(args):
     config, providers = setup()
     from fm import models as M
-    for p in providers.values():
-        if args.provider and p.name != args.provider:
-            continue
+    selected = [p for p in providers.values() if not args.provider or p.name == args.provider]
+    def listing(p):
         try:
-            ids = catalog.catalog(config, p, args.account, fresh=args.refresh) if args.account else \
-                catalog.catalog(config, p, fresh=args.refresh)
-        except (RuntimeError, OSError, ValueError) as e:
-            print(f"{p.name}: unavailable ({str(e)[:120]})")
-            continue
+            ids = catalog.catalog(config, p, args.account, fresh=args.refresh)
+        except (RuntimeError, OSError, ValueError) as exc:
+            return f"{p.name}: unavailable ({str(exc)[:120]})"
         own, other = [], []
         for fam, mid in sorted(M.newest_by_family(ids, p.vendor).items()):
             (own if M.vendor_of(mid, p.vendor) == p.vendor else other).append(f"{fam}={mid}")
-        print(f"{p.name}: own: {', '.join(own) or '-'}")
+        result = f"{p.name}: own: {', '.join(own) or '-'}"
         if other:
-            print(f"{' ' * len(p.name)}  third-party (say '{p.aliases[0]} <model>'): {', '.join(other)}")
+            result += f"\n{' ' * len(p.name)}  third-party (say '{p.aliases[0]} <model>'): {', '.join(other)}"
+        return result
+    for result in parallel.batch(selected, listing, parallel.limits(config)["models"]):
+        print(result)
 
 
 def cmd_refresh(args):
@@ -934,13 +994,13 @@ def _flat_keys(obj, prefix=""):
 def cmd_account(args):
     config, providers = setup()
     if args.action == "list":
-        for p in providers.values():
-            if args.provider and p.name != args.provider:
-                continue
-            print(f"{p.name}: " + "  >  ".join(
-                f"{accounts.label(n, r)}[{accounts.priority(config, p, n)}]"
-                + (f" {plan}" if (plan := account_plan(config, p, n, r)[0]) else "")
-                for n, r in accounts.accounts(config, p)))
+        picked = set(req_mod.select(args.provider or "", config, providers))
+        _, _, _, rows = account_rows(config, providers, picked, args.quota, args.refresh)
+        for row in rows:
+            login = {True:"yes", False:"no", None:"unknown"}[row["signed_in"]]
+            checked = row["checked"].get("login", "-")
+            print(f"{row['provider']}/{row['account']}  prio={row['priority']}  {row.get('email') or '-'}  login={login}  checked={checked}  "
+                  f"{_plan_text(row)}  quota={_fmt_quota(row['quota'])}")
         return
     if not args.provider:
         die(f"account {args.action}: name the provider, e.g. `foreman account {args.action} agy b`")
@@ -1199,6 +1259,7 @@ def main():
     r.add_argument("--timeout", type=int, default=0)
     r.add_argument("--quiet", action="store_true")
     r.add_argument("--name")
+    r.add_argument("--understanding", help="publish the host's understanding and next action before dispatch")
     r.add_argument("--exclude", help="comma list of providers / provider/account / models to skip")
     r.add_argument("--user-asked", action="store_true", help="required for a named API run")
     r.add_argument("--oneshot", action="store_true", help="APIs: one text answer, no tools")
@@ -1327,6 +1388,8 @@ def main():
     ac.add_argument("action", choices=["list", "add", "login", "remove", "order", "priority", "label", "plan", "share"])
     ac.add_argument("provider", nargs="?")
     ac.add_argument("rest", nargs="*")
+    ac.add_argument("--quota", action="store_true", help="fetch missing/expired quota in one bounded batch")
+    ac.add_argument("--refresh", action="store_true", help="refresh selected account metadata in parallel")
     ac.set_defaults(fn=cmd_account)
     k = sub.add_parser("key", help="store an API key (read from stdin)")
     k.add_argument("api")

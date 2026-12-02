@@ -6,6 +6,7 @@ asks `can_use_tool` for anything its permission mode would prompt for, and forem
 or deny from approval.decide. Output is the usual stream-json, kept in stdout.log and parsed by the
 claude backend like any other run.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
@@ -13,7 +14,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import approval, inbox, readable, scratch
+from . import approval, inbox, parallel, readable, scratch
 from .acp import RUNNING
 from .store import now
 
@@ -130,6 +131,7 @@ def run(config, job, cmd, prompt, run_dir, env, kill_tree):
                     send({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": msg["text"]}]}})
             time.sleep(1)
     threading.Thread(target=relay, daemon=True).start()
+    requests = ThreadPoolExecutor(max_workers=parallel.limits(config, job.run_name)["approval"], thread_name_prefix="foreman-permission")
     for line in proc.stdout:
         log.write(line)
         log.flush()
@@ -138,7 +140,7 @@ def run(config, job, cmd, prompt, run_dir, env, kill_tree):
         except ValueError:
             continue
         if msg.get("type") == "control_request" and (msg.get("request") or {}).get("subtype") == "can_use_tool":
-            threading.Thread(target=answer, args=(msg,), daemon=True).start()
+            requests.submit(answer, msg)
         elif msg.get("type") == "result":
             turns["done"] += 1
             time.sleep(1.5)                       # a message may be on its way in
@@ -152,6 +154,7 @@ def run(config, job, cmd, prompt, run_dir, env, kill_tree):
         proc.wait(timeout=30)
     except subprocess.TimeoutExpired:
         kill_tree(proc)
+    requests.shutdown(wait=False, cancel_futures=True)
     log.close()
     progress.close()
     return proc.returncode or 0, timed_out, turns["done"] < turns["sent"]

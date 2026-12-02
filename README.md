@@ -185,6 +185,14 @@ foreman account add agy d;  foreman account order agy c,main;  foreman pause agy
 
 ## Independent capabilities and automatic tasks
 
+### Concurrency and batch queries
+
+Before acting, the host states its interpretation of the goal, key constraints and next action. Share this summary with the live conversation using `--understanding`. Automatic planning reports its understanding before execution. Independent reads and edits with disjoint declared write scopes can share a parallel group. Dependent milestones consume the group's completed results.
+
+Each activity type defaults to eight concurrent workers. Inspect the effective limits with `foreman concurrency`. Set `foreman concurrency subagent=16` for the current host conversation or `foreman send NAME --concurrency approval=16` for a named task and its descendants. Standalone CLI hosts can supply a stable `FOREMAN_AGENT_SCOPE`. Change `foreman config concurrency.subagent 16` for a saved default. Quorum settings remain independent.
+
+`account list` and `status` read local snapshots by default. `status --quota` fills missing or expired quota in a bounded batch; `status --refresh` refreshes the selected accounts concurrently. Account probes share a 30-second deadline.
+
 ### Plans, quota windows and remaining tokens
 
 `foreman status --quota` and `--json` show the windows actually supplied by each account. Codex reads app-server metadata with a dated local fallback, Claude Code uses the structured `get_usage` control when available, and Antigravity uses `/usage`. An API account can carry a custom plan label with `foreman account plan openai-api main "Monthly credits"` and a stated balance with `foreman balance openai-api 50`.

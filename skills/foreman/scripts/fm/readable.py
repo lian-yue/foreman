@@ -8,6 +8,7 @@ from . import activity, reply_json, store
 
 
 def arguments(parser):
+    parser.add_argument("--concurrency", action="append", metavar="TYPE=N", help="set a limit for this named task and its continuations")
     parser.add_argument("--requirement", action="append", metavar="TOPIC=TEXT",
                         help="confirmed conversation requirement; use the same topic to revise it, TOPIC= to withdraw")
     parser.add_argument("--rules", action="append", help="an applicable rule/standard or a file containing it")

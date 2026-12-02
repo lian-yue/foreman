@@ -6,6 +6,7 @@ send the prompt, follow session/update notifications (text, tool calls, usage) a
 session/request_permission through approval.decide. Every message is kept in stdout.log; the
 readable steps go to progress.log like any other run.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
@@ -13,7 +14,7 @@ import subprocess
 import threading
 import time
 
-from . import activity, approval, inbox, readable
+from . import activity, approval, inbox, parallel, readable
 from .backends import Result, one_line
 from .store import now
 
@@ -35,7 +36,7 @@ RUNNING = []                                       # agent processes of this for
 
 
 class Client:
-    def __init__(self, cmd, cwd, env, run_dir, on_request):
+    def __init__(self, cmd, cwd, env, run_dir, on_request, workers):
         self.log = open(run_dir / "stdout.log", "w", encoding="utf-8")
         self.eof = threading.Event()
         self.proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -46,6 +47,7 @@ class Client:
         self.on_request, self.next_id, self.replies = on_request, 0, {}
         self.cond, self.lock = threading.Condition(), threading.Lock()
         RUNNING.append(self.proc)                  # stopped with foreman (see run.stop_on_signal)
+        self.requests = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="foreman-permission")
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
 
@@ -68,12 +70,15 @@ class Client:
                     self.cond.notify_all()
             elif "method" in msg:
                 # A request needs an answer (permission, or something we don't offer); a notification doesn't.
-                threading.Thread(target=self._handle, args=(msg,), daemon=True).start() if "id" in msg \
-                    else self.on_request(msg["method"], msg.get("params") or {})
+                if "id" in msg:
+                    self.requests.submit(self._handle, msg)
+                else:
+                    self.on_request(msg["method"], msg.get("params") or {})
         with self.cond:
             self.replies["eof"] = True
             self.cond.notify_all()
         self.eof.set()
+        self.requests.shutdown(wait=False, cancel_futures=True)
 
     def _handle(self, msg):
         """Answer one request from the agent. Whatever goes wrong here, the agent gets an answer (a
@@ -187,7 +192,7 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
     if provider_name == "agy" and job.mode != "full" and not approval.read_only(job):
         cmd.append("--sandbox")
     cmd[0] = shutil.which(cmd[0]) or cmd[0]
-    client = Client(cmd, job.cd, env, run_dir, on_request)
+    client = Client(cmd, job.cd, env, run_dir, on_request, parallel.limits(config, job.run_name)["approval"])
     timed_out = False
     try:
         client.call("initialize", {"protocolVersion": 1, "clientCapabilities": {

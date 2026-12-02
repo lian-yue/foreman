@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import activity, approval, consult, inbox, readable, scratch
+from . import activity, approval, consult, inbox, parallel, readable, scratch
 from .acp import Client
 from .backends import Result, codex_final_text, one_line
 from .store import now
@@ -158,7 +158,7 @@ def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
 
     cmd = server_command(job)
     cmd[0] = shutil.which(cmd[0]) or cmd[0]
-    client = Client(cmd, job.cd, env, run_dir, on_message)
+    client = Client(cmd, job.cd, env, run_dir, on_message, parallel.limits(config, job.run_name)["approval"])
     timed_out = False
     try:
         roots = scratch.shell_roots(config, job) if approval.read_only(job) else []

@@ -26,6 +26,44 @@
               "settled_by"
             ],
             "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "parallel": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "outcome": {
+                      "type": "string"
+                    },
+                    "settled_by": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "writes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "outcome",
+                    "settled_by",
+                    "writes"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "parallel"
+            ],
+            "additionalProperties": false
           }
         ]
       }

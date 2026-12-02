@@ -11,6 +11,8 @@ Run it as `python3 <this skill's folder>/scripts/foreman.py` (below: `foreman`).
 
 ## Choose the capability and surface
 
+Before acting, tell the owner in your own words what outcome they want, the important scope or constraints, and what you will do next. Give a short public rationale for material choices. Proceed when the ordinary meaning is clear. When the owner changes a requirement, state its impact before continuing. Pass that short summary as `--understanding TEXT` to the chosen Foreman command so the same understanding appears in the task's live conversation. Keep it separate from the final deliverable and the owner's authoritative requirements.
+
 For a single assignment use `run`. For a choice, plan or independent judgment use `discuss`, `plan` or `review`. For autonomous work through delivery use `do`. Pass the owner's original brief, and use repeatable `--rules` and `--memory` for agreed constraints and relevant prior context. Read the effective `workflow`, `panels`, `reviews`, `supervise`, `display` and `context` settings with `config`. For conversational changes, set or unset the appropriate global or project config keys. Keep user-specific policy in the configuration.
 
 When the host offers native subagents and the user wants visible tasks, check `foreman config display.native_subagents`. With `auto`, use the host's own subagent launcher for a single assignment. For a composed task run the coordinator with `--native`, keep it running, and follow `foreman watch NAME --json --after 0 -f`. On a `dispatch` event ask one native subagent to run `foreman work TICKET` in the same Foreman environment. Give the subagent the actual role and brief. Reuse its native conversation for later tickets with the same child name. Ask it to relay public progress in its own conversation while the command runs. Continue consuming new events at the returned cursor. The worker command takes ownership once and prints the member's real messages. This uses Claude Code's agent tool, Codex's native subagents, or Antigravity's subagent tool when the host exposes one. If the host has no launcher or `display.native_subagents` is `off`, run Foreman directly and relay significant events from the same dialogue stream.
@@ -24,6 +26,10 @@ Carry forward requirements the owner confirmed in the host conversation, includi
 You are "self": the platform you run in, signed in as your own account — desktop app or CLI makes no difference. If the request names you ("opus 高" inside Claude Code, "sol" inside Codex) or says "own subagent / 自己", do not use foreman: start your own subagent. `foreman resolve <request>` says `"self": true` when that is the case (it finds its host from the process tree). Not self, so through foreman: another platform ("cursor opus" is Cursor's Opus), or another account of your platform ("claude work opus", an account signed in as a different email).
 
 While `foreman run` / `send` works, its steps stream to stderr live; run it in the background (or follow `foreman watch <name> -f`) to keep an eye on it.
+
+For a status question use `account list` or `status` first. They read the local snapshot and can check locally stored login presence. Use `status --quota` when quota was requested; missing or expired quotas are queried as one bounded batch. Use `--refresh` only for an explicit fresh check. Keep stale timestamps visible and unknown results unknown.
+
+Interpret “subagent 16 个” as `foreman concurrency subagent=16` in this host conversation. If the host supplies no conversation id, provide its stable id with `FOREMAN_AGENT_SCOPE` or use `--agent NAME` for a named task. For an existing Foreman task use `foreman send NAME --concurrency subagent=16`. Only change `foreman config concurrency.subagent 16` when the owner asks to save a setting. Dispatch independent assignments concurrently within this allowance. Keep dependent stages and ordered fallback attempts in order.
 
 ## Picking
 

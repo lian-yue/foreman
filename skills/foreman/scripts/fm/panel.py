@@ -1,9 +1,8 @@
 """Independent discussions and scored reviews; both select from the same ordered member list."""
 import json
 import time
-from concurrent.futures import ThreadPoolExecutor
 
-from . import audit, hostbridge, members, readable, reply_json, roles
+from . import audit, hostbridge, members, parallel, readable, reply_json, roles
 
 ACCEPTED = ("agreed", "majority", "host")
 
@@ -65,7 +64,7 @@ def _required(settings, available):
             min(models, len({s.model for s in available})))
 
 
-def collect(pool, settings, ask, evaluate, incumbents=()):
+def collect(pool, settings, ask, evaluate, incumbents=(), *, workers=None):
     """Meet minima or exhaust usable seats. A failure frees its seat; an objection is a vote."""
     _, platforms, models, maximum = limits(settings)
     chosen, skipped, replies = [], [], []
@@ -85,8 +84,7 @@ def collect(pool, settings, ask, evaluate, incumbents=()):
                 break
         if not batch:
             break
-        with ThreadPoolExecutor(max_workers=min(len(batch), 8)) as executor:
-            results = list(executor.map(ask, batch))
+        results = parallel.batch(batch, ask, workers or len(batch))
         for seat, reply in zip(batch, results):
             if reply is None:
                 skipped.append(seat.label())
@@ -115,7 +113,7 @@ def review(config, providers, job, purpose, question, settings=None, history=Non
     deadline = time.monotonic() + settings.get("timeout_seconds", config["default_timeout_seconds"])
     while True:
         versions = roles.fixed_context(job).get("requirement_versions", {})
-        seats, votes, skipped = collect(pool, settings, ask, verdict)
+        seats, votes, skipped = collect(pool, settings, ask, verdict, workers=parallel.limits(config, job.run_name)[parallel.role_kind(purpose)])
         if versions == roles.fixed_context(job).get("requirement_versions", {}):
             return {"decision": verdict(seats, votes), "votes": votes, "unavailable": skipped}
         if time.monotonic() >= deadline or (cancel and cancel.is_set()):
@@ -162,7 +160,7 @@ def review_batch(config, providers, job, purpose, questions):
         pending[:] = [key for key, entry in result.items() if entry["decision"] is None]
         return True if not pending else None
 
-    seats, rows, dropped = collect(pool, settings, ask, evaluate)
+    seats, rows, dropped = collect(pool, settings, ask, evaluate, workers=parallel.limits(config, job.run_name)[parallel.role_kind(purpose)])
     evaluate(seats, rows)
     for entry in result.values():
         entry["unavailable"] = dropped
@@ -198,7 +196,7 @@ def discuss(config, providers, job, purpose, question, draft=None, settings=None
             return hostbridge.ask(job, context, [], settings.get("timeout_seconds", config["default_timeout_seconds"]))
         for seat in active + [s for s in pool if s not in active]:
             value = roles.ask(config, job, purpose + "-chair", seat.words(), instruction, transcript, seat=seat,
-                              schema=proposal_schema)
+                              schema=proposal_schema, kind=parallel.role_kind(purpose, "discussion"))
             if value:
                 return value
         return None
@@ -227,7 +225,7 @@ def discuss(config, providers, job, purpose, question, draft=None, settings=None
                   '\n\nReply with JSON {"agree":true|false,"reason":"basis or objection and concrete revision"}.')
         def vote(seat):
             text = roles.ask(config, job, purpose, seat.words(), prompt, transcript,
-                             settings.get("timeout_seconds", 600), seat=seat, schema="agreement")
+                             settings.get("timeout_seconds", 600), seat=seat, schema="agreement", kind=parallel.role_kind(purpose, "discussion"))
             if text is None:
                 return None
             def agreement(obj):
@@ -241,7 +239,8 @@ def discuss(config, providers, job, purpose, question, draft=None, settings=None
 
         # Retain the same panel across revisions. Replacements see the full public discussion.
         wanted = dict(settings, min_members=max(len(active), settings.get("min_members", 1)))
-        active, votes, dropped = collect(pool, wanted, vote, lambda seats, values: bool(values), incumbents=active)
+        active, votes, dropped = collect(pool, wanted, vote, lambda seats, values: bool(values), incumbents=active,
+                                         workers=parallel.limits(config, job.run_name)[parallel.role_kind(purpose, "discussion")])
         skipped.extend(dropped)
         pool = [s for s in pool if s.label() not in dropped]
         rounds.append({"draft": draft, "votes": votes})
