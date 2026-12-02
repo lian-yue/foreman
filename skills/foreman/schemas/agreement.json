@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "properties": {
+    "agree": {
+      "type": "boolean"
+    },
+    "reason": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "agree",
+    "reason"
+  ],
+  "additionalProperties": false
+}

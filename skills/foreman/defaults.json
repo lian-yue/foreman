@@ -1,22 +1,47 @@
 {
   "cache_ttl_minutes": 60,
+  "quota_estimates": {"lookback_days": 30, "min_samples": 2, "min_percent_drop": 2},
   "share_main_setup": true,
   "quota_cooldown_hours": 24,
   "budget_reserve_usd": 5,
   "rate_limit_wait_max_seconds": 60,
   "default_timeout_seconds": 1800,
+  "context": {
+    "rule_files": ["AGENTS.md", "CLAUDE.md"], "max_tokens": 300000, "max_messages": 400, "trim_to": 0.7, "windows": {},
+    "decision_rules": [
+      "Preserve the owner's original goal, requirements, agreed design, exclusions and public contracts. Evaluate alternatives against them at each stage.",
+      "Fill unspecified details using the applicable formal standard (including RFCs), an adopted versioned draft, the official stable specification or reference implementation, or a demonstrably common interoperable convention. State the source, version and relevant provision. Distinguish requirements from recommendations and implementation defaults.",
+      "When a premise is incorrect or an engineering choice conflicts with a standard, check the evidence and automatically apply the governing standard or established interoperable practice. Report the source, impact and decision. Depart only for a specific exception explicitly confirmed by the owner; state interoperability consequences. A vote cannot extend the authorized task."
+    ]
+  },
+  "display": {"live_dialogue":true, "native_subagents":"auto", "native_claim_seconds":15},
+  "sessions": {"idle_minutes": 60},
+  "reviews": {
+    "work": {"members":[{"model":"astra"},{"model":"neon"},{"model":"opus"}], "min_members":1, "min_models":1, "min_platforms":1, "max_members":3, "max_context_rounds":4, "max_tokens":300000, "no":-0.5, "yes":0.5},
+    "approval": {"members": [{"model":"sonnet"},{"model":"hydrogen"},{"model":"terra"}], "min_members":1, "min_models":1, "min_platforms":1, "max_members":3, "max_context_rounds":4, "max_tokens":300000, "no":-0.5, "yes":0.5},
+    "scratch": {"members": [{"model":"sonnet"},{"model":"hydrogen"},{"model":"terra"}], "min_members":1, "min_models":1, "min_platforms":1, "max_members":3, "max_context_rounds":4, "max_tokens":300000, "no":-0.5, "yes":0.5}
+  },
+  "scratch": {"places":["**/.cache/**","**/.tmp/**","**/.temp/**"], "not":["**/.git/**","**/.ssh/**"], "review":true, "max_batch":32, "shell_roots":["$GOCACHE","$GOMODCACHE","$PIP_CACHE_DIR","$npm_config_cache","$XDG_CACHE_HOME"]},
+  "supervise": {"enabled":true, "members":[{"model":"sonnet","effort":"medium"},{"model":"hydrogen","effort":"medium"},{"model":"terra","effort":"medium"}], "min_members":1, "min_platforms":1, "min_models":1, "max_members":3, "min_interval_seconds":120, "max_context_rounds":4, "max_tokens":300000, "yes":0.5, "no":-0.5, "severe":-0.9, "on_drift":"next", "on_severe":"now"},
+  "workflow": {"tier":"medium", "consult":"panel:consult", "executors":{}, "max_stages":16, "max_revisions":2, "direct_settled":true, "review":true},
+  "panels": {
+    "plan": {"members":[{"model":"astra"},{"model":"neon"},{"model":"opus"},{"model":"carbon"}], "min_platforms":2, "min_models":2, "max_members":4, "rounds":4, "chair":"first", "on_no_consensus":"unresolved"},
+    "consult": {"members":[{"model":"astra"},{"model":"neon"},{"model":"opus"}], "min_platforms":2, "min_models":2, "max_members":3, "rounds":4, "chair":"first", "on_no_consensus":"unresolved"},
+    "approval": {"members":[{"model":"sonnet"},{"model":"hydrogen"},{"model":"terra"}], "min_platforms":2, "min_models":2, "max_members":3, "rounds":2, "timeout_seconds":1800, "chair":"first", "on_no_consensus":"unresolved"}
+  },
   "conflict": {
     "on_conflict": "allow",
     "isolate": "worktree",
     "copy_ignore": ["node_modules", ".cache", "__pycache__", ".venv", "target", "dist"]
   },
   "approval": {
+    "cache_minutes": 0,
     "chain": ["auto"],
     "allow": [],
     "deny": ["cmd:git push*", "cmd:*git push *", "cmd:rm -rf /*", "cmd:sudo *", "cmd:*curl *| *sh*", "cmd:*mkfs*", "cmd:*dd if=*of=/dev/*"],
     "timeout_seconds": 600,
     "on_timeout": "deny",
-    "read_only_commands": ["ls*", "cat *", "head *", "tail *", "wc *", "grep *", "rg *", "fd *", "find *", "tree*", "pwd", "echo *", "which *", "type *", "file *", "stat *", "du *", "df*", "sort *", "uniq *", "cut *", "tr *", "jq *", "awk *", "sed -n *", "diff *", "cmp *", "git log*", "git show*", "git diff*", "git status*", "git blame*", "git branch*", "git rev-parse*", "git ls-files*", "git grep*", "go list*", "go doc*", "go vet*", "go version", "node -v", "python3 --version", "cargo tree*", "npm ls*"],
+    "read_only_commands": ["ls*", "cat *", "head *", "tail *", "wc *", "grep *", "rg *", "fd *", "find *", "tree*", "pwd", "echo *", "which *", "type *", "file *", "stat *", "du *", "df*", "sort *", "uniq *", "cut *", "tr *", "jq *", "awk *", "sed -n *", "diff *", "cmp *", "git log*", "git show*", "git diff*", "git status*", "git blame*", "git branch*", "git rev-parse*", "git ls-files*", "git grep*", "go list*", "go doc*", "go vet*", "go version", "node -v", "python3 --version", "cargo tree*", "npm ls*", "curl *", "wget -qO- *", "wget -O- *", "wget -O - *", "dig *", "nslookup *", "host *", "ping *"],
     "write_markers": [">", "| sh", "|sh", "| bash", "-delete", "-exec", "--exec", " rm ", " mv ", " cp ", "tee ", "touch ", "mkdir ", "sed -i", "chmod ", "chown ", "git commit", "git checkout", "git switch", "git reset", "git stash", "git apply", "git push", "git rebase", "git merge", "-o ", "--output"]
   },
   "efforts": ["medium", "high", "xhigh"],
@@ -90,19 +115,19 @@
   "tiers": {
     "low": [
       {
-        "use": "codex",
+        "platform": "codex",
         "model": "sol",
         "effort": "medium",
         "priority": 1
       },
       {
-        "use": "agy",
+        "platform": "agy",
         "model": "neon",
         "effort": "medium",
         "priority": 2
       },
       {
-        "use": "agy",
+        "platform": "agy",
         "model": "carbon",
         "effort": "medium",
         "priority": 3
@@ -110,25 +135,25 @@
     ],
     "medium": [
       {
-        "use": "agy",
+        "platform": "agy",
         "model": "neon",
         "effort": "high",
         "priority": 1
       },
       {
-        "use": "agy",
+        "platform": "agy",
         "model": "carbon",
         "effort": "high",
         "priority": 2
       },
       {
-        "use": "codex",
+        "platform": "codex",
         "model": "sol",
         "effort": "high",
         "priority": 3
       },
       {
-        "use": "codex",
+        "platform": "codex",
         "model": "astra",
         "effort": "high",
         "priority": 4
@@ -136,19 +161,19 @@
     ],
     "high": [
       {
-        "use": "agy",
+        "platform": "agy",
         "model": "neon",
         "effort": "xhigh",
         "priority": 1
       },
       {
-        "use": "agy",
+        "platform": "agy",
         "model": "carbon",
         "effort": "high",
         "priority": 2
       },
       {
-        "use": "codex",
+        "platform": "codex",
         "model": "astra",
         "effort": "xhigh",
         "priority": 3
@@ -156,13 +181,13 @@
     ],
     "ultra": [
       {
-        "use": "codex",
+        "platform": "codex",
         "model": "astra",
         "effort": "xhigh",
         "priority": 1
       },
       {
-        "use": "agy",
+        "platform": "agy",
         "model": "neon",
         "effort": "xhigh",
         "priority": 2
@@ -197,6 +222,7 @@
     "chain": ["host"],
     "marker": "QUESTION:",
     "max_rounds": 8,
+    "max_context_rounds": 4,
     "preamble": "If you need a decision or information you cannot find yourself, stop and end your reply with a line starting with QUESTION: followed by your question(s). You will get an answer and continue. Do not ask about things you can check or decide yourself."
   }
 }

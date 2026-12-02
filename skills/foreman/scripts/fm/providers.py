@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -161,13 +162,83 @@ def isolated_home(home, nested, own_words=()):
         run_quiet(["security", "unlock-keychain", "-p", "", str(kc)], env=env)
 
 
-def _jwt_email(token):
+def _jwt_claims(token):
     try:
         payload = token.split(".")[1]
         payload += "=" * (-len(payload) % 4)
-        return json.loads(base64.urlsafe_b64decode(payload)).get("email")
+        return json.loads(base64.urlsafe_b64decode(payload))
     except (IndexError, ValueError, AttributeError):
+        return {}
+
+
+def _jwt_email(token):
+    return _jwt_claims(token).get("email")
+
+
+def rpc_result(cmd, env, messages, want_id, timeout=30, after=None):
+    """Start a JSON-RPC-over-stdio agent server, send `messages`, and return the result of the
+    response with id `want_id` (None on error or timeout). `after(result)` may return more
+    messages to send before the server is stopped (e.g. closing a session). Nothing is billed:
+    used only for account/session metadata."""
+    import tempfile
+    import threading
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, encoding="utf-8", env=env, cwd=tempfile.gettempdir())
+    except OSError:
         return None
+    found = []
+
+    def read():
+        for line in proc.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("id") == want_id and "method" not in msg:
+                found.append(msg.get("result"))
+                return
+    reader = threading.Thread(target=read, daemon=True)
+    try:
+        reader.start()
+        for msg in messages:
+            proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.flush()
+        reader.join(timeout)                      # a hung server is stopped below either way
+        if found and after:
+            for msg in after(found[0]) or []:
+                proc.stdin.write(json.dumps(msg) + "\n")
+            proc.stdin.flush()
+            time.sleep(0.5)
+    except OSError:
+        pass
+    finally:
+        proc.kill()
+        proc.wait()
+    return found[0] if found else None
+
+
+def _codex_metadata(env, method, timeout=20):
+    hello = {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "foreman", "version": "1"}}}
+    return rpc_result(["codex", "app-server"], env,
+                      [hello, {"method": "initialized"}, {"id": 2, "method": method, "params": {}}], 2, timeout)
+
+
+def _window(label, scope, used, reset):
+    if type(used) not in (float, int) or not 0 <= used <= 100:
+        return None
+    try:
+        if isinstance(reset, str):
+            reset = datetime.fromisoformat(reset.replace("Z", "+00:00"))
+            if reset.tzinfo is None:
+                return None
+        elif reset is not None:
+            reset = datetime.fromtimestamp(reset).astimezone()
+    except (ValueError, TypeError, OSError, OverflowError):
+        return None
+    if reset is not None and reset <= store.now():
+        return None
+    return {"label": label, "scope": scope, "left": 100 - used, "reset": reset}
 
 
 class Provider:
@@ -235,6 +306,11 @@ class Provider:
         """The signed-in email, read locally; None when the platform doesn't keep it locally."""
         return None
 
+    def plan(self, account):
+        """The account's subscription ("free", "plus", "pro", "max 5x"...) as the platform reports
+        it, without spending tokens; None when the platform doesn't tell."""
+        return None
+
     def signed_in(self, account):
         code, out, err = run_quiet(self.login_check_command(), timeout=40, env=self.env(account))
         return code == 0 and not AUTH_RE.search(out + err)
@@ -263,6 +339,7 @@ class Provider:
 
 
 class Codex(Provider):
+    free_probe = True
     name, vendor, binary, backend, aliases = "codex", "openai", "codex", "codex", ("codex",)
 
     def env(self, account):
@@ -279,6 +356,16 @@ class Codex(Provider):
         auth = store.read_json(self._home(account) / "auth.json", {})
         return _jwt_email(((auth.get("tokens") or {}).get("id_token")) or "")
 
+    def plan(self, account):
+        """Live from `codex app-server` (account/read: no model call); else the plan in the saved
+        sign-in token, which is only as new as the token."""
+        live = (_codex_metadata(self.env(account), "account/read") or {}).get("account")
+        if live:
+            return live.get("planType")
+        auth = store.read_json(self._home(account) / "auth.json", {})
+        claims = _jwt_claims(((auth.get("tokens") or {}).get("id_token")) or "")
+        return (claims.get("https://api.openai.com/auth") or {}).get("chatgpt_plan_type")
+
     def login_check_command(self):
         return ["codex", "login", "status"]
 
@@ -288,10 +375,19 @@ class Codex(Provider):
             raise RuntimeError(err.strip() or "codex debug models failed")
         data = json.loads(out)
         models = data.get("models", data) if isinstance(data, dict) else data
-        return [m["slug"] for m in models if isinstance(m, dict) and m.get("visibility") != "hide"]
+        visible = [m for m in models if isinstance(m, dict) and m.get("visibility") != "hide"]
+        from . import status
+        windows = {m["slug"]:m["context_window"] for m in visible if type(m.get("context_window")) is int and m["context_window"] > 0}
+        if windows:
+            status.put(f"windows|{self.name}/{account}", windows, self.config)
+        return [m["slug"] for m in visible]
 
     def quota(self, account):
-        """The rate-limit windows Codex recorded with its latest response (local session logs)."""
+        """Prefer the account's live limits. On older servers use dated local observations."""
+        live = _codex_metadata(self.env(account), "account/rateLimits/read")
+        if isinstance(live, dict) and ("rateLimits" in live or "rateLimitsByLimitId" in live):
+            limits = (live.get("rateLimitsByLimitId") or {}).get("codex") or live.get("rateLimits") or {}
+            return self._windows(limits)
         sessions = self._home(account) / "sessions"
         files = sorted(sessions.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime) if sessions.is_dir() else []
         for f in reversed(files[-5:]):
@@ -299,26 +395,39 @@ class Codex(Provider):
             for line in f.read_text(errors="replace").splitlines():
                 if '"rate_limits"' in line:
                     try:
-                        rl = json.loads(line)["payload"].get("rate_limits") or {}
+                        event = json.loads(line)
+                        rl = event["payload"].get("rate_limits") or {}
                     except (ValueError, KeyError, AttributeError):
                         continue
                     if rl.get("limit_id") in (None, "codex") and (rl.get("primary") or rl.get("secondary")):
-                        limits = rl
+                        limits = rl, event.get("timestamp")
             if limits:
-                out = []
-                for slot in ("primary", "secondary"):
-                    w = limits.get(slot)
-                    if w:
-                        mins = w.get("window_minutes") or 0
-                        label = "weekly" if mins >= 7 * 1440 else ("5h" if mins == 300 else f"{mins}min")
-                        reset = datetime.fromtimestamp(w["resets_at"]).astimezone() if w.get("resets_at") else None
-                        out.append({"label": label, "left": round(100 - float(w.get("used_percent", 0)), 1),
-                                    "reset": reset, "scope": "all"})
-                return out
+                snapshot, stamp = limits
+                try:
+                    at = datetime.fromisoformat(stamp.replace("Z", "+00:00")) if isinstance(stamp, str) else None
+                except ValueError:
+                    continue
+                if at is not None and at.tzinfo is not None:
+                    return [dict(r, observed_at=store.stamp(at)) for r in self._windows(snapshot)]
         return None
+
+    @staticmethod
+    def _windows(limits):
+        rows = []
+        for slot in ("primary", "secondary"):
+            w = limits.get(slot)
+            if not isinstance(w, dict):
+                continue
+            minutes = w.get("windowDurationMins", w.get("window_minutes"))
+            label = {300:"5h", 10080:"weekly"}.get(minutes, f"{minutes}min" if minutes else slot)
+            row = _window(label, "all", w.get("usedPercent", w.get("used_percent")), w.get("resetsAt", w.get("resets_at")))
+            if row is not None:
+                rows.append(row)
+        return rows
 
 
 class Claude(Provider):
+    free_probe = True
     name, vendor, binary, backend, aliases = "claude", "anthropic", "claude", "claude", ("claude", "claude-code")
 
     def env(self, account):
@@ -335,6 +444,58 @@ class Claude(Provider):
         d = self.account_dir(account)
         f = d / ".claude.json" if d else REAL_HOME / ".claude.json"
         return ((store.read_json(f, {}) or {}).get("oauthAccount") or {}).get("emailAddress")
+
+    def plan(self, account):
+        """From the profile Claude Code keeps in .claude.json: its rate-limit tier
+        ("default_claude_max_5x" -> "max 5x"), else the organization type ("claude_pro" -> "pro")."""
+        d = self.account_dir(account)
+        f = d / ".claude.json" if d else REAL_HOME / ".claude.json"
+        acct = (store.read_json(f, {}) or {}).get("oauthAccount") or {}
+        tier = acct.get("userRateLimitTier") or acct.get("organizationRateLimitTier") or ""
+        tier = re.sub(r"^(default_)?claude_", "", tier) if "claude_" in tier else ""
+        kind = re.sub(r"^claude_", "", acct.get("organizationType") or "")
+        return (tier or kind).replace("_", " ") or None
+
+    def quota(self, account):
+        """Query Claude's structured /usage control without a prompt or a transcript scan."""
+        import tempfile
+        request = {"type":"control_request", "request_id":"quota", "request":{"subtype":"get_usage", "skip_behaviors":True}}
+        try:
+            proc = subprocess.run(["claude", "-p", "--verbose", "--no-session-persistence", "--input-format", "stream-json",
+                                   "--output-format", "stream-json"], input=json.dumps(request) + "\n",
+                                  cwd=tempfile.gettempdir(), env=self.env(account), capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace", timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        for line in proc.stdout.splitlines():
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            reply = msg.get("response") if isinstance(msg, dict) else None
+            if not isinstance(reply, dict) or reply.get("request_id") != "quota" or reply.get("subtype") != "success":
+                continue
+            usage = reply.get("response") or {}
+            limits = usage.get("rate_limits")
+            if not isinstance(limits, dict):
+                return None
+            rows = []
+            for key, label, scope in (("five_hour","5h","all"), ("seven_day","weekly","all"),
+                                      ("seven_day_opus","Opus weekly","family:opus"),
+                                      ("seven_day_sonnet","Sonnet weekly","family:sonnet")):
+                w = limits.get(key)
+                if isinstance(w, dict):
+                    row = _window(label, scope, w.get("utilization"), w.get("resets_at"))
+                    if row:
+                        rows.append(row)
+            for w in limits.get("model_scoped") or []:
+                if isinstance(w, dict) and isinstance(w.get("display_name"), str):
+                    family = w["display_name"].strip().lower()
+                    row = _window(w["display_name"] + " weekly", "family:" + family, w.get("utilization"), w.get("resets_at"))
+                    if row and not any(r["scope"] == row["scope"] for r in rows):
+                        rows.append(row)
+            return rows
+        return None
 
     def signed_in(self, account):
         """The CLI's own sign-in (.claude.json can name an account the CLI isn't signed in to,
@@ -423,6 +584,19 @@ class Agy(Provider):
     def login_command(self, account):
         return ["agy"]
 
+    def plan(self, account):
+        """The tier agy's ACP server reports with a new session ("Google AI Pro"); the session is
+        closed again at once and no prompt is sent."""
+        import tempfile
+        rpc = lambda i, m, p: {"jsonrpc": "2.0", "id": i, "method": m, "params": p}
+        result = rpc_result(["agy", "acp"], self.env(account),
+                            [rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}}),
+                             rpc(2, "session/new", {"cwd": tempfile.gettempdir(), "mcpServers": []})], 2, timeout=40,
+                            after=lambda r: [rpc(3, "session/close", {"sessionId": r.get("sessionId")})]
+                            if r and r.get("sessionId") else [])
+        tier = (((result or {}).get("_meta") or {}).get("antigravity") or {}).get("tier") or {}
+        return tier.get("name") or tier.get("id")
+
     def identity(self, account):
         """agy keeps the email nowhere but its CLI log ("authenticated successfully as ...")."""
         logs = (self.account_dir(account) or REAL_HOME) / ".gemini" / "antigravity-cli" / "log"
@@ -475,10 +649,11 @@ class Agy(Provider):
                 pass
             scope = "pool:gemini" if pool.startswith("gemini") else ("pool:claude" if pool.startswith("claude") else f"family:{pool.split()[0]}")
             window = cols[1].lower()
-            window = "weekly" if "week" in window else ("5h" if "five" in window or "5" in window else cols[1].strip())
+            window = "weekly" if "week" in window else ("5h" if re.search(r"\b(5|five)[ _-]*(h(?:ours?)?)\b", window) else cols[1].strip())
             name = "Gemini" if pool.startswith("gemini") else ("Claude+GPT" if pool.startswith("claude") else cols[0].strip())
-            rows.append({"label": f"{name} {window}",
-                         "left": float(m.group(1)), "reset": reset, "scope": scope})
+            row = _window(f"{name} {window}", scope, 100 - float(m.group(1)), reset)
+            if row:
+                rows.append(row)
         return rows or None
 
     def quota_scopes(self, model_id):
@@ -539,4 +714,9 @@ def all_providers(config):
         out[cls.name] = cls(config)
     for name in config.get("apis", {}):
         out[name] = Api(config, name)
+    # Extra names for a platform (config "aliases": {"claude": ["anthropic-cli"]}); the vendor words
+    # (gpt, openai, anthropic, gemini...) already name each vendor's own platform.
+    for name, words in (config.get("aliases") or {}).items():
+        if name in out:
+            out[name].aliases = tuple(dict.fromkeys(tuple(out[name].aliases) + tuple(w.lower() for w in words)))
     return out

@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 
-from . import approval, inbox
+from . import activity, approval, inbox, readable
 from .backends import Result, one_line
 from .store import now
 
@@ -135,6 +135,7 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
 
     def flush():
         if "".join(words).strip():
+            readable.record(run_dir, "Agent", "".join(words), relay=False)
             say("say: " + one_line("".join(words), 400))
 
     prompting = threading.Event()               # updates before the prompt are a replay (session/load)
@@ -146,7 +147,9 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
             u = params.get("update") or {}
             kind = u.get("sessionUpdate")
             if kind == "agent_message_chunk":
-                words.append(((u.get("content") or {}).get("text")) or "")
+                delta = (u.get("content") or {}).get("text") or ""
+                activity.publish(job.run_name, "speech", delta)
+                words.append(delta)
                 res.saw_work = True
             elif kind == "tool_call":
                 flush()
@@ -165,7 +168,7 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
                 command=raw.get("CommandLine") or raw.get("command") or (tc.get("title") if tc.get("kind") == "execute" else ""),
                 paths=[loc.get("path") for loc in tc.get("locations") or [] if loc.get("path")]
                 or [v for k, v in raw.items() if k.lower() in ("path", "file_path", "targetfile", "absolutepath") and isinstance(v, str)],
-                raw=tc)
+                raw=tc, escalation=raw.get("BypassSandbox") is True)    # agy: run it outside its sandbox
             ok, _, why = approval.decide(config, job, req, job.run_name, say)
             if not ok:
                 denied.append(f"{req.kind}: {one_line(req.subject(), 120)} ({why})")
@@ -178,8 +181,11 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
         return None                               # fs/terminal requests: we offer neither
 
     cmd = list(ACP_COMMAND[provider_name])
-    if provider_name == "agy" and job.mode != "full":
-        cmd.append("--sandbox")                    # commands restricted to the folder, as without approvals
+    # Commands restricted to the folder, as without approvals. Not for a read-only run: every command
+    # there asks and only the read-only list (or an approver) lets one run, so the sandbox would add
+    # nothing but cutting the network, which ACP can't open (no --settings for read_url grants).
+    if provider_name == "agy" and job.mode != "full" and not approval.read_only(job):
+        cmd.append("--sandbox")
     cmd[0] = shutil.which(cmd[0]) or cmd[0]
     client = Client(cmd, job.cd, env, run_dir, on_request)
     timed_out = False
@@ -195,16 +201,19 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
                               timeout=120)["sessionId"]
         res.session = sid
         on_session(sid)
-        try:
-            client.call("session/set_model", {"sessionId": sid, "modelId": model}, timeout=60)
-        except (RuntimeError, TimeoutError) as e:
-            say(f"note: could not choose {model} ({one_line(e, 120)}); the agent's default model runs")
+        client.call("session/set_model", {"sessionId": sid, "modelId": model}, timeout=60)
         if job.mode == "read" and provider_name == "cursor":
             try:
                 client.call("session/set_mode", {"sessionId": sid, "modeId": "ask"}, timeout=60)
             except (RuntimeError, TimeoutError):
                 pass
         text = ("READ-ONLY TASK: do not create, edit or delete any file.\n\n" if job.mode == "read" else "") + prompt
+        if "--sandbox" in cmd:
+            # The sandbox has no network and ACP can't open it: say how to get it (the request to run
+            # outside the sandbox goes to the approval chain; commands that write nothing pass).
+            text += ("\n\nShell commands run in a sandbox without network access. When a command needs "
+                     "the network (fetching a standard, an RFC or docs, downloading), request to run it "
+                     "outside the sandbox; prefer commands that only read, e.g. curl to stdout.")
         say(f"started over ACP: {provider_name} / {model} / approvals: {' > '.join(approval.chain_of(config, job))}")
         prompting.set()
         stop_watch = threading.Event()
@@ -223,22 +232,24 @@ def run(config, job, provider_name, model, prompt, run_dir, env, on_session, kil
             while True:
                 result = client.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]},
                                      timeout=job.timeout or None)
+                stop = result.get("stopReason")
+                if stop != "end_turn" and not (stop == "cancelled" and inbox.waiting(job.run_name, now_only=True)):
+                    res.errors.append(f"stopReason: {stop}" if stop else "missing ACP stopReason")
+                    break
                 msgs = inbox.take(job.run_name)
                 if not msgs:
                     break
                 flush()                           # what came in during that turn: the next turn, same session
                 words.clear()
                 text = inbox.joined(msgs)
+                readable.record(run_dir, "Dispatcher", text)
                 say("you: " + one_line(text, 300))
         finally:
             stop_watch.set()
         flush()
-        res.final = "".join(words).strip()
-        stop = result.get("stopReason")
+        res.final = "".join(words).strip() if stop == "end_turn" else ""
         if not res.final and stop == "end_turn" and denied:
-            res.final = "(the agent ended its turn without a reply after these were denied: " + "; ".join(denied) + ")"
-        if stop not in ("end_turn", None):
-            res.errors.append(f"stopReason: {stop}")
+            res.errors.append("no reply after permission was denied: " + "; ".join(denied))
         u = result.get("usage") or {}
         if u:
             cached = u.get("cachedReadTokens", 0) or 0

@@ -131,16 +131,19 @@ def _anthropic_stream(client, params, progress):
         return result(error_type="connection", error=str(e))
     usage = msg.usage
     cached = getattr(usage, "cache_read_input_tokens", 0) or 0
-    usage_text = f"in {usage.input_tokens:,} (cache read {cached:,}), out {usage.output_tokens:,}"
-    tokens = {"input": usage.input_tokens + cached, "cached_input": cached, "output": usage.output_tokens}
+    created = getattr(usage, "cache_creation_input_tokens", 0) or 0
+    inputs = usage.input_tokens + cached + created
+    usage_text = f"in {inputs:,} (cache read {cached:,}, write {created:,}), out {usage.output_tokens:,}"
+    tokens = {"input": inputs, "cached_input": cached, "output": usage.output_tokens}
     if msg.stop_reason == "refusal":
         details = getattr(msg, "stop_details", None)
         return result(model=msg.model, usage=usage_text, tokens=tokens, stop_reason="refusal", error_type="refusal",
                       error=f"declined ({getattr(details, 'category', None) or 'no category'})")
     text = "".join(b.text for b in msg.content if b.type == "text")
-    if msg.stop_reason == "max_tokens":
-        return result(text=text, model=msg.model, usage=usage_text, tokens=tokens, stop_reason="max_tokens",
-                      error_type="truncated", error="answer cut off at max_tokens")
+    if msg.stop_reason not in ("end_turn", "stop_sequence"):
+        return result(model=msg.model, usage=usage_text, tokens=tokens, stop_reason=msg.stop_reason,
+                      error_type="truncated" if msg.stop_reason == "max_tokens" else "incomplete",
+                      error=f"no complete text answer (stop_reason: {msg.stop_reason})")
     return result(ok=True, text=text, model=msg.model, usage=usage_text, tokens=tokens, stop_reason=msg.stop_reason)
 
 
@@ -177,10 +180,15 @@ def _openai_chat(client, req, progress):
     u = resp.usage
     cached = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0) or 0 if u else 0
     tokens = {"input": u.prompt_tokens, "cached_input": cached, "output": u.completion_tokens} if u else None
-    text = resp.choices[0].message.content or ""
-    return result(ok=True, text=text, model=resp.model, tokens=tokens,
-                  usage=f"in {u.prompt_tokens:,} (cached {cached:,}), out {u.completion_tokens:,}" if u else None,
-                  stop_reason=resp.choices[0].finish_reason)
+    choice = resp.choices[0] if resp.choices else None
+    reason = choice.finish_reason if choice else None
+    usage = f"in {u.prompt_tokens:,} (cached {cached:,}), out {u.completion_tokens:,}" if u else None
+    if reason != "stop":
+        return result(model=resp.model, tokens=tokens, usage=usage, stop_reason=reason,
+                      error_type="truncated" if reason == "length" else "incomplete",
+                      error=f"no complete text answer (finish_reason: {reason})")
+    return result(ok=True, text=choice.message.content or "", model=resp.model, tokens=tokens,
+                  usage=usage, stop_reason=reason)
 
 
 def _openai_response(client, req, params, progress):
@@ -348,6 +356,9 @@ def gemini_call(req):
     if finish == "MAX_TOKENS":
         return result(text=text, model=model, usage=usage_text, tokens=tokens, stop_reason=finish,
                       error_type="truncated", error="answer cut off at max output tokens")
+    if finish != "STOP":
+        return result(model=model, usage=usage_text, tokens=tokens, stop_reason=finish,
+                      error_type="incomplete", error=f"no complete Gemini response (finishReason: {finish})")
     return result(ok=True, text=text, model=model, usage=usage_text, tokens=tokens, stop_reason=finish)
 
 

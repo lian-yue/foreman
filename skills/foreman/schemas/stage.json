@@ -1,0 +1,28 @@
+{
+  "type": "object",
+  "properties": {
+    "task": {
+      "type": "string"
+    },
+    "basis": {
+      "type": "string"
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "read",
+        "write"
+      ]
+    },
+    "executor": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "task",
+    "basis",
+    "mode",
+    "executor"
+  ],
+  "additionalProperties": false
+}

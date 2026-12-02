@@ -18,7 +18,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
-from . import acp, apis, approval, catalog, claude_host, codex_server, consult, errors, inbox, models, routing, status, store
+from . import acp, activity, apis, approval, catalog, claude_host, codex_server, consult, errors, inbox, models, readable, roles, routing, status, store
 from .backends import BACKENDS, ProgressLog, Result, one_line
 from .gitdiff import changed_paths, git_snapshot
 from .providers import AUTH_RE
@@ -65,7 +65,7 @@ def unique_name(prefix):
 
 
 def session_dir(name):
-    return store.RUNS_DIR / name
+    return store.RUNS_DIR / activity.name(name)
 
 
 def new_turn_dir(name):
@@ -98,6 +98,8 @@ def append_transcript(name, out, prompt, mode):
         lines += ["### Files changed\n"] + [f"- {x}" for x in out.changed[:100]] + [""]
     lines += ["### Answer\n", (res.final or "(no answer)").strip(), ""]
     path = session_dir(name) / "transcript.md"
+    if out.run_dir and res.final:
+        readable.record(out.run_dir, "Answer", res.final)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
         if f.tell() == 0:
@@ -147,7 +149,7 @@ class LiveEcho:
 # Variables a host agent CLI sets for its commands: an agent foreman starts is not inside that host.
 HOST_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_", "CLAUDE_PID", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CURSOR_AGENT",
                 "CURSOR_CONVERSATION_ID", "CURSOR_REQUEST_ID", "GROK_AGENT", "GROK_SANDBOX", "GROK_SESSION_ID",
-                "ANTIGRAVITY_", "AI_AGENT")
+                "ANTIGRAVITY_", "AI_AGENT", "FOREMAN_PARENT_RUN", "FOREMAN_ROOT_RUN")
 
 
 def scrub_env(env):
@@ -251,14 +253,17 @@ def run_cli(config, job, cand, model, effort, name, prompt):
             model, effort = catalog.agy_on_key(config, p, job.child_env, model, effort, cand.account)
             job.effort = effort
         run_dir = new_turn_dir(name)
+        readable.record(run_dir, "Dispatcher", job.current_request)
         (run_dir / "prompt.md").write_text(prompt, encoding="utf-8")
-        job.run_name, job.task_summary = name, prompt
+        job.run_name, job.task_summary = name, job.current_request
         # Approvals: over ACP where the platform speaks it; elsewhere its own sandbox governs the run.
         # agy has no read-only sandbox: a read-only run goes over ACP so every edit request is refused.
         via_acp = p.backend in acp.ACP_COMMAND and (approval.intercepts(config, job)
                                                     or (job.mode == "read" and p.backend == "agy"))
-        via_host = approval.intercepts(config, job) and p.backend == "claude"
-        via_codex = approval.intercepts(config, job) and p.backend == "codex"
+        via_host = p.backend == "claude" and (approval.intercepts(config, job) or
+                                             (job.mode == "read" and config.get("scratch")))
+        # Codex read-only runs go over the app-server too: only there can a read-only sandbox have the network.
+        via_codex = p.backend == "codex" and (approval.intercepts(config, job) or job.mode == "read")
         if getattr(job, "read_only", False) and not (via_acp or via_host or via_codex):
             job.mode = "read"                      # can't check edits one by one here: fully read-only
             cand.notes.append(f"{p.backend} can't allow only some folders: it ran fully read-only")
@@ -284,7 +289,7 @@ def run_cli(config, job, cand, model, effort, name, prompt):
     note_session(name, provider=p.name, account=cand.account, model=model, effort=effort, mode=job.mode, cd=job.cd,
                  run_dir=str(run_dir), pid=os.getpid(), running=True, session=known)
     if via_acp or via_codex:
-        echo = LiveEcho(run_dir, not job.quiet).__enter__()
+        echo = LiveEcho(run_dir, not (job.quiet or getattr(job, "live_dialogue", False))).__enter__()
         before, start = git_snapshot(job.cd), time.time()
         with stop_on_signal():
             if via_acp:
@@ -300,16 +305,17 @@ def run_cli(config, job, cand, model, effort, name, prompt):
     progress = ProgressLog(run_dir, p.backend, lambda s: note_session(name, session=s),
                            f"started {cand.label()} -> {model} / {effort} / {job.mode}")
     progress.start()
-    echo = LiveEcho(run_dir, not job.quiet).__enter__()
+    echo = LiveEcho(run_dir, not (job.quiet or getattr(job, "live_dialogue", False))).__enter__()
     before, start, timed_out = git_snapshot(job.cd), time.time(), False
     if via_host:
         with stop_on_signal():
-            returncode, timed_out = claude_host.run(config, job, cmd, prompt, run_dir, scrub_env(job.child_env),
-                                                    kill_tree)
+            returncode, timed_out, missing_result = claude_host.run(config, job, cmd, prompt, run_dir,
+                                                                  scrub_env(job.child_env), kill_tree)
         progress.stop()
         echo.__exit__()
         res = Result()
         parse(run_dir, res)
+        res.incomplete |= missing_result
         return _outcome(config, cand, model, effort, name, run_dir, res, timed_out, returncode, before, start, known)
     popen_extra = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     with open(run_dir / "stdout.log", "w", encoding="utf-8") as out, open(run_dir / "stderr.log", "w", encoding="utf-8") as err:
@@ -363,10 +369,6 @@ def run_cli(config, job, cand, model, effort, name, prompt):
         res.errors, res.incomplete = [], False
         res.final = (res.final + "\n\n" if res.final else "") + "(stopped here for your message)"
         return _outcome(config, cand, model, effort, name, run_dir, res, False, 0, before, start, known)
-    if res.incomplete and not timed_out:
-        res.errors.append("the agent's output stream ended before its final event")
-    if res.plain_output and proc.returncode != 0:
-        res.errors.append(res.plain_output[-800:])
     return _outcome(config, cand, model, effort, name, run_dir, res, timed_out, proc.returncode, before, start, known)
 
 
@@ -378,6 +380,15 @@ def _outcome(config, cand, model, effort, name, run_dir, res, timed_out, returnc
     if res.saw_work and not res.session:
         res.session = known
     stderr_text = (run_dir / "stderr.log").read_text(encoding="utf-8", errors="replace") if (run_dir / "stderr.log").exists() else ""
+    if is_limit_notice(res):
+        res.errors.append(res.final.strip())      # agy prints "⚠ Individual quota reached ..." as its answer, exit 0
+    if res.plain_output and (returncode != 0 or res.incomplete):
+        res.errors.append(res.plain_output[-800:])
+    if res.incomplete and not timed_out:
+        res.errors.append("the agent's output stream ended before its final event")
+        res.final = ""                           # partial speech is already in the live conversation
+    if not res.final and not res.errors and returncode == 0 and not timed_out:
+        res.errors.append("the agent ended without a final answer")
     ok = returncode == 0 and not timed_out and not res.errors and bool(res.final)
     changed = changed_paths(before, after) if before is not None and after is not None else []
     if res.files and not changed:
@@ -398,6 +409,14 @@ def _outcome(config, cand, model, effort, name, run_dir, res, timed_out, returnc
     return out
 
 
+def is_limit_notice(res):
+    """An "answer" that is only the platform's quota / rate-limit notice: short, no work done, and
+    it says when the limit resets. A real answer that merely talks about quotas does more."""
+    text = (res.final or "").strip()
+    return (bool(text) and len(text) < 300 and not res.commands and not res.files
+            and errors.classify(text) in ("quota", "rate") and bool(errors.RESET_HINT_RE.search(text)))
+
+
 def _cd_of(name):
     return load_sessions().get(name, {}).get("cd") or os.getcwd()
 
@@ -410,12 +429,14 @@ def run_oneshot(config, job, cand, model, effort, name, prompt):
         path = Path(f).expanduser()
         prompt += f"\n\n--- file: {path} ---\n{path.read_text(errors='replace')}"
     history = load_sessions().get(name, {}).get("history", []) if job.resume else []
-    full = prompt
-    if history:
-        earlier = "\n\n".join(f"### Earlier request {i}\n{h['q']}\n\n### Your earlier answer {i}\n{h['a']}"
-                              for i, h in enumerate(history, 1))
-        full = f"{earlier}\n\n### Follow-up request\n{prompt}"
+    earlier = []
+    for item in history:
+        earlier.extend(("Earlier request:\n" + item["q"], "Earlier answer:\n" + item["a"]))
+    full = readable.render(config, roles.fixed_context(job), [*getattr(job, "role_history", []), *earlier],
+                           prompt, cand.model, getattr(job, "context_window", None))
     run_dir = new_turn_dir(name)
+    job.run_name, job.task_summary = name, job.current_request
+    readable.record(run_dir, "Dispatcher", job.current_request)
     (run_dir / "prompt.md").write_text(full, encoding="utf-8")
     progress = run_dir / "progress.log"
     with open(progress, "a", encoding="utf-8") as f:
@@ -426,7 +447,7 @@ def run_oneshot(config, job, cand, model, effort, name, prompt):
                "schema": json.loads(Path(job.schema).read_text(encoding="utf-8")) if job.schema else None,
                "progress_file": str(progress), "rate_wait_max": config.get("rate_limit_wait_max_seconds", 60)}
     start = time.time()
-    with LiveEcho(run_dir, not job.quiet):
+    with LiveEcho(run_dir, not (job.quiet or getattr(job, "live_dialogue", False))):
         try:
             r = apis.call(p, cand.account, payload, timeout=job.timeout or None)
         except subprocess.TimeoutExpired:
@@ -434,6 +455,8 @@ def run_oneshot(config, job, cand, model, effort, name, prompt):
         except RuntimeError as e:
             r = {"ok": False, "error_type": "setup", "error": str(e)}
     elapsed = time.time() - start
+    if r.get("ok") and not (isinstance(r.get("text"), str) and r["text"].strip()):
+        r = dict(r, ok=False, text="", error_type="empty_response", error="the API returned no final answer")
     with open(progress, "a", encoding="utf-8") as f:
         f.write(f"[{store.now():%H:%M:%S}] " + ("done" if r.get("ok") else f"error: {one_line(r.get('error'), 300)}") + "\n")
     (run_dir / "result.json").write_text(json.dumps(r, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -453,6 +476,23 @@ def run_oneshot(config, job, cand, model, effort, name, prompt):
 
 def attempt(config, job, cand, model, effort, name, prompt):
     """Run one candidate; a rate limit with a short wait is waited out and retried (twice at most)."""
+    job.current_request = prompt
+    windows = status.get(f"windows|{cand.key}") or {}
+    job.context_window = windows.get(model)
+    native = not (cand.provider.kind == "api" and job.oneshot)
+    if native:
+        fixed = roles.fixed_context(job)
+        marker = readable.context_marker(config, fixed)
+        full = readable.render(config, fixed, getattr(job, "role_history", []),
+                                 prompt, cand.model, job.context_window)
+        previous = (load_sessions().get(name) or {}).get("delivered_context", {})
+        resumed = bool(job.resume and previous.get("conversation") == [cand.key, model, job.resume])
+        change = readable.context_update(previous, marker) if resumed else None
+        if change is not None:
+            prompt = readable.render(config, {}, [], "\n\n".join(s for s in (change, prompt) if s),
+                                     cand.model, job.context_window)
+        else:
+            prompt = full
     for _ in range(3):
         if cand.provider.kind == "api" and job.oneshot:
             out = run_oneshot(config, job, cand, model, effort, name, prompt)
@@ -466,6 +506,8 @@ def attempt(config, job, cand, model, effort, name, prompt):
             out.kind = "quota"                 # no short wait offered: treat as out of quota
             break
         time.sleep(wait + 1)
+    if native and out.kind == "ok" and out.res.session:
+        note_session(name, delivered_context=dict(marker, conversation=[cand.key, model, out.res.session]))
     return out
 
 
@@ -477,8 +519,8 @@ def after_quota(config, out):
         store.update_state(lambda st: st.setdefault("api_blocked", {}).__setitem__(
             c.key, {"at": store.stamp(store.now()), "reason": out.detail[:200]}))
         return f"{c.key} blocked until the user asks for it again (or states a new balance)"
-    if getattr(c.provider, "free_probe", False) and routing.check_quota(config, c) is not None \
-            and status.cooldowns(c.key):
+    probed = getattr(c.provider, "free_probe", False) and routing.check_quota(config, c) is not None
+    if probed and status.cooldowns(c.key):
         cds = status.cooldowns(c.key)
         return "; ".join(f"{c.key} {s} cooling down until {v['until'][5:16].replace('T', ' ')}" for s, v, _ in cds)
     reset = errors.parse_reset(out.detail + "\n" + "\n".join(out.stderr.strip().splitlines()[-8:]))
@@ -486,8 +528,10 @@ def after_quota(config, out):
         until, how = reset + status.RESET_GRACE, "reset time + 1 min"
     else:
         until, how = store.now() + timedelta(hours=float(config.get("quota_cooldown_hours", 24))), "no reset time given"
-    # A limit that names the model's family ("usage limit for Opus") stops only that family.
-    named = [f for f in models.families_of(out.model or "") if f in out.detail.lower()]
+    # A limit that names the model's family ("usage limit for Opus") stops only that family; so does
+    # one the free probe shows no empty bucket for (agy's per-model "Individual quota reached").
+    families = sorted(models.families_of(out.model or ""))
+    named = [f for f in families if f in out.detail.lower()] or (families if probed else [])
     scope = f"family:{named[0]}" if named else "all"
     status.set_cooldown(config, c.key, scope, until, f"quota; {how}")
     return f"{c.key} {scope} cooling down until {until:%m-%d %H:%M} ({how}); checked again within the TTL"
@@ -505,6 +549,23 @@ def note_event(cand, kind, **fields):
 USAGE_FILE = store.DATA_DIR / "usage.jsonl"
 
 
+def usage_since(since, accounts=None):
+    """Yield complete ledger entries for the requested time and accounts, preserving native counters."""
+    if not USAGE_FILE.is_file():
+        return
+    with USAGE_FILE.open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.endswith("\n"):
+                continue
+            try:
+                row = json.loads(line)
+                at = store.parse_time(row["at"])
+                if at >= since and (accounts is None or (row["provider"], row["account"]) in accounts):
+                    yield at, row
+            except (TypeError, KeyError, ValueError):
+                continue
+
+
 def record_usage(config, out, name):
     """One line per attempt in data/usage.jsonl: when, who, which model, tokens, cost (API cost is
     the real spend; for subscription platforms it is the API-price equivalent, for comparison)."""
@@ -520,6 +581,9 @@ def record_usage(config, out, name):
     with open(USAGE_FILE, "a") as f:
         store.lock_file(f)
         f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    if (tk and out.kind == "ok" and getattr(out.cand.provider, "free_probe", False)
+            and status.get(f"quota|{out.cand.key}") is None):
+        routing.check_quota(config, out.cand)
 
 
 # ---------------------------------------------------------------- the task
@@ -533,7 +597,7 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
         while remaining:
             cand = remaining[0] if follow_up else routing.claim(remaining)
             remaining.remove(cand)
-            if cand.provider.kind == "cli" and is_self(config, None, cand.provider.name, cand.account, host):
+            if not getattr(job, "allow_host_account", False) and cand.provider.kind == "cli" and is_self(config, None, cand.provider.name, cand.account, host):
                 tried.append(f"{cand.label()}: this is you (the host and its account); use your own subagent for it")
                 continue
             try:
@@ -576,6 +640,8 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
                 if msgs:
                     prompt = inbox.joined(msgs)
                 else:
+                    if out.kind != "ok":
+                        break
                     question = consult.question_in(config, out.res.final)
                     if not question or rounds >= max_rounds:
                         break
@@ -615,6 +681,8 @@ def report(out, tried, name, job, state):
         return
     c, res = out.cand, out.res
     if job.quiet:
+        if out.kind != "ok":
+            print(f"foreman: {out.kind}: {out.detail or 'the turn did not complete'}", file=sys.stderr)
         print(res.final)
         return
     status_word = {"ok": "ok", "timeout": "timed out", "quota": "QUOTA EXHAUSTED", "auth": "not signed in"}.get(out.kind, out.kind)
