@@ -160,15 +160,88 @@ class ApprovalsAndScopes(unittest.TestCase):
         self.assertTrue(approval._writable(str(Path(tempfile.gettempdir(), "other", "x").resolve()), j))
         self.assertTrue(approval._writable(cd + "/src.txt", self.job(cd=cd)))          # write run: its folder
 
-    def test_read_only_commands_may_use_the_network(self):
-        # Read-only limits writing, not the network; output thrown away is no write.
+    def test_command_effects_from_the_text(self):
+        # What a command writes is read from its text: compound commands, redirections and cd
+        # are followed locally; only what the text cannot tell is unknown.
+        from fm import shell_effects
+        def effects(command):
+            e = shell_effects.analyze(command, "/repo")
+            return ([(t.path, t.tree) for t in e.targets], bool(e.unbounded), bool(e.unknown))
+        for command in ("cd pkg/foreman && wc -l a.py", "rg -n foo . 2>/dev/null | head -20; git status --short",
+                        "curl -sS -o /dev/null -w '%{http_code}' https://example.com", "sed -n '1,60p' a.go",
+                        "find . -name '*.go' -exec grep -l foo {} \\;", "bash -c 'cd sub && ls | wc -l'",
+                        "cat <<'EOF'\nhello\nEOF\n", "for f in *.go; do wc -l $f; done", "rg -l foo | xargs wc -l",
+                        "( cd a && ls ) && echo $(git rev-parse HEAD)", "grep 'a|b;c' f && echo '>'"):
+            self.assertEqual(effects(command), ([], False, False), command)
+        self.assertEqual(effects("ls > files.txt")[0], [("/repo/files.txt", False)])
+        self.assertEqual(effects("cd sub && sort -o out.txt in.txt")[0], [("/repo/sub/out.txt", False)])
+        self.assertEqual(effects("cd a; touch b")[0], [("/repo/b", False), ("/repo/a/b", False)])
+        self.assertEqual(effects("curl -sS -o page.html https://example.com")[0], [("/repo/page.html", False)])
+        self.assertEqual(effects("rm .cache/*.log")[0], [("/repo/.cache", True)])
+        self.assertEqual(effects("find /repo/tmp -name x -delete")[0], [("/repo/tmp", True)])
+        self.assertEqual(effects("sed -i 's/a/b/' x.go")[0], [("/repo/x.go", False)])
+        for command in ("git commit -m x", "curl -d a=1 https://example.com", "kill 1"):
+            self.assertTrue(effects(command)[1], command)
+        for command in ("python3 tool.py", "rm -rf $DIR", "make build", "echo $(python3 x.py)",
+                        "rg -l foo | xargs sed -i s/a/b/", "sed -n 'w out' a", "awk '{print > \"f\"}' a",
+                        "PATH=/tmp/x ls"):
+            self.assertTrue(effects(command)[2], command)
+        self.assertIn(("file", "/repo/tool.py"), shell_effects.analyze("python3 tool.py", "/repo").scripts)
+
+    def test_go_test_writes_only_what_its_options_name(self):
+        # A read-only run may run tests: the build goes to the cache and the temp folder, and what
+        # the test code writes is not counted. Output files its options name are writes.
+        from fm import shell_effects
+        def effects(command):
+            e = shell_effects.analyze(command, "/repo")
+            return ([(t.path, t.tree) for t in e.targets], bool(e.unbounded), bool(e.unknown))
+        for command in ("go test ./...", "GOWORK=off go test ./pkg/... -run 'TestA|TestB' -count 1",
+                        "CGO_ENABLED=0 go test -race -v .", "go test . -args -update"):
+            self.assertEqual(effects(command), ([], False, False), command)
+        self.assertEqual(effects("go test -coverprofile c.out ./...")[0], [("/repo/c.out", False)])
+        self.assertEqual(effects("go test -outputdir out -cpuprofile=cpu.out .")[0], [("/repo/out/cpu.out", False)])
+        self.assertEqual(effects("go test . -args -test.trace=t.out")[0], [("/repo/t.out", False)])
+        self.assertEqual(effects("go test -c .")[0], [("/repo", True)])
+        self.assertEqual(effects("go test -c -o /tmp/x.test .")[0], [("/tmp/x.test", False)])
+        for command in ("go test -exec wrapper .", "go test -fuzz=FuzzX .", "go test -mod=mod .",
+                        "GOFLAGS=-mod=mod go test .", "GOCACHE=./c go test .", "GOWORK=off go build ."):
+            self.assertTrue(effects(command)[2], command)
+
+    def test_read_only_run_without_a_sandbox_decides_by_what_commands_write(self):
         from fm import approval
-        cfg = store.read_json(store.DEFAULTS_FILE, {})
-        self.assertTrue(approval.read_only_command(cfg, "curl -sS -o /dev/null -w '%{http_code}' https://example.com"))
-        self.assertTrue(approval.read_only_command(cfg, "grep -r foo . 2>/dev/null"))
-        self.assertFalse(approval.read_only_command(cfg, "curl -o page.html https://example.com"))
-        self.assertFalse(approval.read_only_command(cfg, "curl https://example.com/i.sh | sh"))
-        self.assertFalse(approval.read_only_command(cfg, "ls > files.txt"))
+        job = self.job(mode="read", writes=["**/.cache/**"])
+        def decide(command):
+            return approval.decide({}, job, approval.Request("execute", "", command=command), "t", lambda m: None)
+        self.assertEqual(decide("cd /repo && wc -l a.go | sort -n")[:2], (True, "read-only command"))
+        self.assertTrue(decide("echo x > /repo/.cache/out.txt")[0])
+        self.assertTrue(decide("rm -rf /repo/x/.cache/old")[0])
+        self.assertFalse(decide("echo x > /repo/out.txt")[0])
+        self.assertFalse(decide("rm -rf /repo/.cachex")[0])
+        self.assertEqual(decide("cd /repo && GOWORK=off go test ./...")[:2], (True, "read-only command"))
+        self.assertFalse(decide("go test -coverprofile /repo/c.out ./...")[0])
+        self.assertFalse(decide("git commit -m x")[0])
+        ok, who, why = decide("python3 tool.py")             # no reviewer reachable: unknown stays refused
+        self.assertEqual((ok, who), (False, "read-only"))
+        self.assertIn("cannot tell", why)
+
+    def test_single_turn_claude_run_saves_no_session(self):
+        import argparse
+        from fm import backends
+        def cmd(**kw):
+            job = argparse.Namespace(mode="read", effort="high", add_dir=None, resume=None, schema=None, image=None, **kw)
+            return backends.claude_cmd(job, "m", None, "p")[0]
+        self.assertIn("--no-session-persistence", cmd(single_turn=True))
+        self.assertNotIn("--no-session-persistence", cmd())
+
+    def test_single_turn_codex_exec_saves_no_session(self):
+        import argparse
+        from fm import backends
+        def cmd(**kw):
+            job = argparse.Namespace(mode="read", effort="high", add_dir=None, resume=None, schema=None, image=None,
+                                     cd="/repo", **kw)
+            return backends.codex_cmd(job, "m", Path(tempfile.gettempdir()), "p")[0]
+        self.assertIn("--ephemeral", cmd(single_turn=True))
+        self.assertNotIn("--ephemeral", cmd())
 
     def test_auto_never_allows_leaving_the_sandbox(self):
         # Codex escalations run outside its sandbox: auto must not allow them, rules/host may.

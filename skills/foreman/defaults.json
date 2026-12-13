@@ -21,7 +21,8 @@
   "reviews": {
     "work": {"members":[{"model":"astra"},{"model":"neon"},{"model":"opus"}], "min_members":1, "min_models":1, "min_platforms":1, "max_members":3, "max_context_rounds":4, "max_tokens":300000, "no":-0.5, "yes":0.5},
     "approval": {"members": [{"model":"sonnet"},{"model":"hydrogen"},{"model":"terra"}], "min_members":1, "min_models":1, "min_platforms":1, "max_members":3, "max_context_rounds":4, "max_tokens":300000, "no":-0.5, "yes":0.5},
-    "scratch": {"members": [{"model":"sonnet"},{"model":"hydrogen"},{"model":"terra"}], "min_members":1, "min_models":1, "min_platforms":1, "max_members":3, "max_context_rounds":4, "max_tokens":300000, "no":-0.5, "yes":0.5}
+    "scratch": {"members": [{"model":"sonnet"},{"model":"hydrogen"},{"model":"terra"}], "min_members":1, "min_models":1, "min_platforms":1, "max_members":3, "max_context_rounds":4, "max_tokens":300000, "no":-0.5, "yes":0.5},
+    "commands": {"members": [{"model":"sonnet"},{"model":"hydrogen"},{"model":"terra"}], "min_members":1, "min_models":1, "min_platforms":1, "max_members":1, "max_context_rounds":1, "max_tokens":300000, "timeout_seconds":180, "no":-0.5, "yes":0.5}
   },
   "scratch": {"places":["**/.cache/**","**/.tmp/**","**/.temp/**"], "not":["**/.git/**","**/.ssh/**"], "review":true, "max_batch":32, "shell_roots":["$GOCACHE","$GOMODCACHE","$PIP_CACHE_DIR","$npm_config_cache","$XDG_CACHE_HOME"]},
   "supervise": {"enabled":true, "members":[{"model":"sonnet","effort":"medium"},{"model":"hydrogen","effort":"medium"},{"model":"terra","effort":"medium"}], "min_members":1, "min_platforms":1, "min_models":1, "max_members":3, "min_interval_seconds":120, "max_context_rounds":4, "max_tokens":300000, "yes":0.5, "no":-0.5, "severe":-0.9, "on_drift":"next", "on_severe":"now"},
@@ -42,9 +43,7 @@
     "allow": [],
     "deny": ["cmd:git push*", "cmd:*git push *", "cmd:rm -rf /*", "cmd:sudo *", "cmd:*curl *| *sh*", "cmd:*mkfs*", "cmd:*dd if=*of=/dev/*"],
     "timeout_seconds": 600,
-    "on_timeout": "deny",
-    "read_only_commands": ["ls*", "cat *", "head *", "tail *", "wc *", "grep *", "rg *", "fd *", "find *", "tree*", "pwd", "echo *", "which *", "type *", "file *", "stat *", "du *", "df*", "sort *", "uniq *", "cut *", "tr *", "jq *", "awk *", "sed -n *", "diff *", "cmp *", "git log*", "git show*", "git diff*", "git status*", "git blame*", "git branch*", "git rev-parse*", "git ls-files*", "git grep*", "go list*", "go doc*", "go vet*", "go version", "node -v", "python3 --version", "cargo tree*", "npm ls*", "curl *", "wget -qO- *", "wget -O- *", "wget -O - *", "dig *", "nslookup *", "host *", "ping *"],
-    "write_markers": [">", "| sh", "|sh", "| bash", "-delete", "-exec", "--exec", " rm ", " mv ", " cp ", "tee ", "touch ", "mkdir ", "sed -i", "chmod ", "chown ", "git commit", "git checkout", "git switch", "git reset", "git stash", "git apply", "git push", "git rebase", "git merge", "-o ", "--output"]
+    "on_timeout": "deny"
   },
   "efforts": ["medium", "high", "xhigh"],
   "platforms": {

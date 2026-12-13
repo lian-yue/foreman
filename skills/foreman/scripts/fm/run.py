@@ -659,24 +659,32 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
             # for the dispatcher pauses the run instead).
             rounds, max_rounds = 0, int((config.get("consult") or {}).get("max_rounds", 8))
             say = (lambda m: None) if job.quiet else (lambda m: print(f"[{store.now():%H:%M:%S}] {m}", file=sys.stderr, flush=True))
-            while out.kind in ("ok", "failed") and (out.res.session or mode_label == "oneshot"):
+            # A single-turn run keeps no conversation: a message sent while it ran (a confirmed
+            # requirement change) asks the same request again, fresh, under the updated context.
+            single, request = getattr(job, "single_turn", False), prompt
+            while out.kind in ("ok", "failed") and (out.res.session or mode_label == "oneshot" or single):
                 msgs = inbox.take(name)
-                if msgs:
-                    prompt = inbox.joined(msgs)
+                if single:
+                    if not msgs:
+                        break
+                    prompt, job.resume = request, None
                 else:
-                    if out.kind != "ok":
-                        break
-                    question = consult.question_in(config, out.res.final)
-                    if not question or rounds >= max_rounds:
-                        break
-                    answer, who = consult.answer(config, job, question, say)
-                    if answer is None:
-                        if who != "none":
-                            out.question, out.ask_who = question, who
-                        break
-                    rounds += 1
-                    prompt = f"Answer to your question (from {who}):\n\n{answer}"
-                job.resume = "history" if mode_label == "oneshot" else out.res.session
+                    if msgs:
+                        prompt = inbox.joined(msgs)
+                    else:
+                        if out.kind != "ok":
+                            break
+                        question = consult.question_in(config, out.res.final)
+                        if not question or rounds >= max_rounds:
+                            break
+                        answer, who = consult.answer(config, job, question, say)
+                        if answer is None:
+                            if who != "none":
+                                out.question, out.ask_who = question, who
+                            break
+                        rounds += 1
+                        prompt = f"Answer to your question (from {who}):\n\n{answer}"
+                    job.resume = "history" if mode_label == "oneshot" else out.res.session
                 out = attempt(config, job, cand, out.model, out.effort, name, prompt)
                 if out.cost:
                     apis.record_spend(cand.provider.name, cand.account, out.cost)

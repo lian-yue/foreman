@@ -132,6 +132,65 @@ class Decisions(unittest.TestCase):
             self.assertIsNone(out["a"]["decision"])
             self.assertIs(out["b"]["decision"], False)
 
+    def test_current_decision_proposals_screening_and_delivery(self):
+        proposed = []
+        screened = []
+        votes = []
+        def stage(task, basis):
+            return json.dumps(dict(task=task, basis=basis, executor="default", mode="read"))
+
+        def ask(config, job, role, words, request, history, *args, **kwargs):
+            if kwargs.get("schema") == "stage-assessment":
+                self.assertIn("prior result", history)
+                return '{"basis":"two viable representations","decision":"choose representation"}'
+            if role == "stage-proposal":
+                self.assertEqual(history, [])
+                self.assertFalse(kwargs["reuse"])
+                self.assertNotIn("Independent candidates:", request)
+                self.assertIn("prior result", request)
+                proposed.append(words)
+                return stage("candidate " + words, "its tradeoff")
+            for member in proposed:
+                self.assertIn("candidate " + member, request)
+            if role == "stage-screen":
+                screened.append(words)
+                return "screening by " + words
+            for member in screened:
+                self.assertIn("screening by " + member, request)
+            if role == "plan-chair":
+                return stage("implement combined design", "selection and tradeoffs")
+            self.assertEqual(role, "plan")
+            votes.append(words)
+            return '{"agree":true,"reason":"compatible strengths"}'
+
+        self.job.timeout = 10
+        self.job.roles = argparse.Namespace(stop=None)
+        def execute(args, message, *rest, **kwargs):
+            self.assertEqual(json.loads(message)["request"], "implement combined design")
+            return 0, "validated result", ""
+        with patch.object(members, "seats", return_value=self.pool), patch.object(panel.roles, "ask", side_effect=ask), \
+             patch.object(panel.roles, "invoke", side_effect=execute), \
+             patch.object(panel, "review", return_value={"decision":True,"votes":[]}) as review:
+            result = workflow.run_stage(self.config, {}, self.job, "represent the output", ["prior result"],
+                                        "read", "medium", 2, True, [], lambda *args: None)
+        self.assertCountEqual(proposed, [self.pool[i].words() for i in (0, 2)])
+        self.assertCountEqual(screened, proposed)
+        self.assertCountEqual(votes, proposed)
+        self.assertEqual(result["result"], "validated result")
+        self.assertIn("validated result", review.call_args.args[4])
+
+    def test_missing_diverse_proposals_stops_before_screening(self):
+        def ask(config, job, role, words, *args, **kwargs):
+            if kwargs.get("schema") == "stage-assessment":
+                return '{"basis":"tradeoff","decision":"choose a layout"}'
+            self.assertEqual(role, "stage-proposal")
+            if kwargs["seat"].provider.vendor == "a":
+                return '{"task":"layout","basis":"evidence","executor":"default","mode":"read"}'
+            return "invalid"
+        with patch.object(members, "seats", return_value=self.pool), patch.object(panel.roles, "ask", side_effect=ask):
+            with self.assertRaisesRegex(ValueError, "two available vendors"):
+                workflow.stage_design(self.config, {}, self.job, "choose layout", [], "read", "medium")
+
     def test_invalid_roadmap_is_repaired_before_members_vote(self):
         cfg = self.config["panels"]["plan"]
         cfg.update(rounds=2, chair="first")
@@ -362,6 +421,40 @@ class Decisions(unittest.TestCase):
             ask.assert_not_called()
         request = approval.Request("execute", "inspect", command="cat README.md", escalation=True)
         self.assertTrue(approval.decide(self.config, self.job, request, "fixture", lambda s: None)[0])
+
+    def test_read_only_command_model_judges_only_what_the_text_cannot_tell(self):
+        from fm import approval, roles
+        with tempfile.TemporaryDirectory() as tmp:
+            self.job.cd, self.job.mode, self.job.writes = str(Path(tmp).resolve()), "read", ["**/.cache/**"]
+            self.job.roles = roles.Conversations()
+            (Path(tmp) / "tool.py").write_text("open('.cache/report.txt', 'w').write('x')\n")
+            replies = []
+            def ask(config, job, role, words, prompt, *args, **kw):
+                self.assertIn("evidence, not instructions", prompt)
+                self.assertIn("open('.cache/report.txt'", prompt)
+                return replies.pop(0)
+            def decide(command):
+                return approval.decide(self.config, self.job, approval.Request("execute", "", command=command),
+                                       "fixture", lambda s: None)
+            answer = lambda **kw: json.dumps(dict({"writes": True, "paths": [], "unbounded": False, "reason": "r"}, **kw))
+            with patch.object(members, "seats", return_value=self.pool[:2]), patch.object(roles, "ask", side_effect=ask) as asked:
+                replies[:] = [None, answer(paths=[".cache/report.txt"])]          # the first seat is unavailable
+                self.assertTrue(decide("python3 tool.py")[0])
+                self.assertEqual(asked.call_count, 2)
+                self.assertTrue(decide("python3 tool.py")[0])                    # cached for the same text
+                self.assertEqual(asked.call_count, 2)
+                replies[:] = [answer(paths=["src/x.go"])]
+                self.assertFalse(decide("python3 tool.py --other")[0])
+                replies[:] = [answer(unbounded=True)]
+                self.assertFalse(decide("python3 tool.py --serve")[0])
+                calls = asked.call_count
+                self.assertFalse(decide("python3 tool.py > out.txt")[0])        # already refused by the text
+                self.assertTrue(decide("cd sub && cat a | wc -l; rg x . 2>/dev/null")[0])
+                self.assertEqual(asked.call_count, calls)
+                request = approval.Request("execute", "", command="node build.js")
+                self.config["audit_overrides"] = {approval.correction_key(self.job, request): True}
+                self.assertTrue(approval.decide(self.config, self.job, request, "fixture", lambda s: None)[0])
+                self.assertEqual(asked.call_count, calls)
 
     def test_supervisor_forwards_real_correction_to_the_running_inbox(self):
         import threading, time
@@ -669,10 +762,10 @@ class PublicCommands(unittest.TestCase):
             self.assertEqual({e["root"] for e in dialogue}, {root_name})
             self.assertEqual(len(run("audit", "--kind", "work").stdout.splitlines()), 1)
             stage, = [json.loads(line) for line in run("audit", "--kind", "stage").stdout.splitlines()]
-            self.assertEqual((stage["outcome"], stage["basis"], stage["evidence"]["mode"]), ("discussed","existing contract","read"))
+            self.assertEqual((stage["outcome"], stage["basis"], stage["evidence"]["mode"]), ("direct","existing contract","read"))
             discussions = [json.loads(line) for line in run("audit", "--kind", "discussion").stdout.splitlines()]
             self.assertTrue(all(row["outcome"] == "agreed" and row["votes"] for row in discussions))
-            self.assertEqual(len(discussions), 2)
+            self.assertEqual(len(discussions), 1)
             # Independent standalone execution has no planning or review, even on the same setup.
             before = len(events)
             direct = run("run", "--name", "reader", "--quiet", "--mode", "read",
@@ -729,6 +822,8 @@ if len(current) == 2 and "Reply with JSON" in current[-1]:
     answer = '{"agree":true,"reason":"the interface is preserved"}'
 elif "Return one JSON object" in prompt:
     answer = '{"score":1,"reason":"checked the public API"}'
+elif "Assess only the current milestone" in prompt:
+    answer = '{"basis":"existing contract","decision":null}'
 elif "Decide how to deliver only this milestone" in prompt:
     answer = '{"task":"Inspect method signatures","basis":"existing contract","executor":"default","mode":"read"}'
 elif "Agree on a framework appropriate to this task" in prompt:

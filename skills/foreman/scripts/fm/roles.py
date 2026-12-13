@@ -116,6 +116,8 @@ class Conversations:
                         args += ["--model-version", seat.version]
                 if "api" in words.lower().split():
                     args += ["--oneshot", "--user-asked"]
+                if not reuse:
+                    args.append("--single-turn")     # nothing continues it: keep no provider conversation
                 message = json.dumps({"context": fixed, "request": request, "history": history, "concurrency_kind":kind}, ensure_ascii=False)
                 used = readable.size(readable.render(config, fixed, history, request))
             activity.publish(job.run_name, "Member", f"{role}: {words} ({name})")

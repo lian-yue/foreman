@@ -3,20 +3,21 @@ import copy
 import json
 from pathlib import Path
 
-from . import audit, panel, parallel, readable, reply_json, roles
+from . import audit, members, panel, parallel, readable, reply_json, roles
 
 
 def plan(config, providers, job, task, draft=None):
     maximum = config["workflow"]["max_stages"]
     request = (f"Agree on a framework appropriate to this task: objective, scope, applicable conventions, deliverables, "
                f"and up to {maximum} milestones. Use fewer where sufficient. A milestone describes an outcome, "
-               "not its implementation. Defer design details and executor choice until that milestone. "
+               "not its implementation. Preserve existing architecture, APIs and settled practices. Mark those steps settled. "
+               "Leave competing directions open as a decision milestone. Defer design details and executor choice until that milestone. "
                'Return JSON {"basis":"decisions and applicable standards","milestones":["outcome", ...]}. For a fully specified step you may use {"outcome":"...", "settled_by":"existing rule or user decision"} instead. '
                'Group independent outcomes as {"parallel":[{"outcome":"...", "writes":[], "settled_by":null}, ...]}. '
                "Empty writes means read-only; name disjoint relative write scopes for independent edits. "
                "Keep branches with data dependencies in separate ordered stages. "
                "Begin the basis with your own brief interpretation of the requested outcome, its material constraints "
-               "and how the team will proceed. Compare alternatives where a choice matters.\n\n" + task)
+               "and how the team will proceed. Identify consequential choices for their respective milestones.\n\n" + task)
     return panel.discuss(config, providers, job, "plan", request, draft=draft, proposal_schema="roadmap",
                          validate=lambda value: roadmap(value, maximum))
 
@@ -59,6 +60,67 @@ def roadmap_fields(obj, maximum):
     return obj["basis"], items
 
 
+STAGE_FORMAT = 'Return JSON {"task":"specific brief","basis":"why","mode":"read or write","executor":"default or configured name"}.'
+
+
+def assess_stage(config, job, milestone, history, settings, pool, mode):
+    assessment = panel.ask_chair(config, job, "plan", settings, pool, [],
+                                 f"Assess only the current milestone: {milestone}. The allowed mode is {mode}. Consider previous results. "
+                                 "If existing standards, APIs, architecture or an established practice settle it, "
+                                 "cite that basis and set decision to null. Leave ordinary implementation details "
+                                 "to the worker. For material disagreement or multiple viable directions, identify "
+                                 "the specific open decision without recommending a solution. "
+                                 'Return {"basis":"evidence","decision":"specific open question"}.',
+                                 history, schema="stage-assessment")
+
+    def assessment_fields(obj):
+        basis, choice = obj.get("basis"), obj.get("decision")
+        if (isinstance(basis, str) and basis.strip() and "decision" in obj and
+                (choice is None or isinstance(choice, str) and choice.strip())):
+            return basis, choice
+
+    assessed = reply_json.select(assessment or "", assessment_fields)
+    if assessed is None:
+        raise ValueError("stage assessment needs a basis and an explicit decision or null")
+    return assessed
+
+
+def independent_designs(config, job, request, settings, pool, options):
+    diverse = dict(settings)
+    for field in ("min_members", "min_models", "min_platforms"):
+        diverse[field] = max(2, settings.get(field, 1))
+
+    def propose(seat):
+        response = roles.ask(config, job, "stage-proposal", seat.words(),
+                             request + "\nIndependently propose one viable direction. Cite the tradeoff "
+                             "and how the executor will verify this milestone. " + STAGE_FORMAT, [],
+                             settings.get("timeout_seconds", 600), reuse=False, seat=seat, schema="stage", kind="plan")
+        try:
+            return parse_stage(response or "", options)
+        except ValueError:
+            return None
+
+    workers = parallel.limits(config, job.run_name)["plan"]
+    seats, designs, skipped = panel.collect(pool, diverse, propose, lambda seats, designs: bool(designs), workers=workers)
+    if len({s.provider.vendor for s in seats}) < 2 or len({s.model for s in seats}) < 2:
+        raise ValueError("independent stage proposals require two available vendors and two models; "
+                         f"received: {[s.label() for s in seats]}, unavailable or invalid: {skipped}")
+    candidates = [dict(member=s.label(), proposal=d) for s, d in zip(seats, designs)]
+    comparison = request + "\nIndependent candidates:\n" + json.dumps(candidates, ensure_ascii=False)
+
+    def screen(seat):
+        assessment = roles.ask(config, job, "stage-screen", seat.words(),
+                               comparison + "\nScreen the candidates. Identify viable directions, incompatible "
+                               "constraints and strengths worth combining. Give reasons in a short comparison.",
+                               [], settings.get("timeout_seconds", 600), reuse=False, seat=seat, kind="plan")
+        if not assessment:
+            raise ValueError(f"no candidate screening from {seat.label()}")
+        return {"member": seat.label(), "assessment": assessment}
+
+    assessments = parallel.batch(seats, screen, workers)
+    return seats, comparison + "\nMembers' screening:\n" + json.dumps(assessments, ensure_ascii=False)
+
+
 def stage_design(config, providers, job, milestone, history, mode, tier):
     options = config["workflow"].get("executors", {})
     request = (f"Decide how to deliver only this milestone: {milestone}\n"
@@ -67,13 +129,27 @@ def stage_design(config, providers, job, milestone, history, mode, tier):
                f"{', '.join(options) or '(none)'}. Members may propose a different method, deliverable structure, "
                "standard or sequence. Identify what can be done directly under a settled rule and its "
                "acceptance check. Resolve conflicting assumptions under the applicable standard or established "
-               "interoperable practice. State the source and tradeoff. Defer later milestones. "
-               'Return JSON {"task":"specific brief","basis":"why","mode":"read or write","executor":"default or configured name"}.')
-    result = panel.discuss(config, providers, job, "plan", readable.render(config, {}, history, request),
-                           proposal_schema="stage", validate=lambda value: parse_stage(value, options))
+               "interoperable practice. State the source and tradeoff. Defer later milestones.")
+    settings = config["panels"]["plan"]
+    pool = members.seats(config, providers, settings["members"])
+    basis, choice = assess_stage(config, job, milestone, history, settings, pool, mode)
+    if choice is None and config["workflow"]["direct_settled"]:
+        return {"task": milestone, "basis": basis, "mode": mode, "executor": "default"}, True
+
+    request = readable.render(config, {}, history, request + "\nAssessment: " + basis)
+    proposers = []
+    if choice:
+        request += "\nCurrent decision: " + choice
+        proposers, request = independent_designs(config, job, request, settings, pool, options)
+        request += ("\nUse the screening and applicable constraints to select a viable candidate or "
+                    "combine compatible strengths. In the basis explain which alternatives were retained or "
+                    "discarded and why. Each voting member must check that comparison. If none are viable, "
+                    "raise the objection in discussion.")
+    result = panel.discuss(config, providers, job, "plan", request + "\n" + STAGE_FORMAT,
+                           proposal_schema="stage", validate=lambda value: parse_stage(value, options), incumbents=proposers)
     if result["status"] not in panel.ACCEPTED:
         raise ValueError("stage discussion stopped: " + result["status"])
-    return parse_stage(result["draft"], options)
+    return parse_stage(result["draft"], options), False
 
 
 def parse_stage(draft, options):
@@ -151,7 +227,7 @@ def run_stage(config, providers, job, item, history, mode, tier, number, final, 
     if direct:
         stage = {"task": milestone, "basis": item["settled_by"], "mode": mode, "executor": "default"}
     else:
-        stage = stage_design(config, providers, job, milestone, history, mode, tier)
+        stage, direct = stage_design(config, providers, job, milestone, history, mode, tier)
     announce("Selected approach and executor", stage["basis"] + " · " + stage["executor"])
     history.append("Stage decision:\n" + json.dumps(stage, ensure_ascii=False))
     work = stage["task"]

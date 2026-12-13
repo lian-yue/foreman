@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "properties": {
+    "basis": {"type": "string"},
+    "decision": {"type": ["string", "null"]}
+  },
+  "required": ["basis", "decision"],
+  "additionalProperties": false
+}
