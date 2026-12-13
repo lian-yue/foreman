@@ -11,50 +11,50 @@ from .providers import all_providers
 
 def register(sub):
     settings = sub.add_parser("concurrency", help="show or change limits for the current host agent or a named task")
-    settings.add_argument("values", nargs="*", metavar="TYPE=N")
+    settings.add_argument("values", nargs="*", metavar="TYPE=N", help="Activity limits, e.g. subagent=4 review=2. Omit to show effective limits.")
     settings.add_argument("--agent", help="scope to this named Foreman task")
     settings.set_defaults(fn=concurrency_command)
     for name, description in (("discuss", "reach agreement on a proposal"), ("plan", "plan a task without executing it"),
                               ("review", "score a decision against the applicable rules"),
-                              ("do", "plan, execute and review the stages of one task")):
-        cmd = sub.add_parser(name, help=description)
-        cmd.add_argument("prompt", nargs="*")
+                              ("do", "execute settled milestones directly and compare independent proposals for material choices before execution and review")):
+        cmd = sub.add_parser(name, help=description, description=description.capitalize() + ".")
+        cmd.add_argument("prompt", nargs="*", help="Task or follow-up text. Use -f for a file.")
         cmd.add_argument("--name", help="name this conversation for show, watch and native dispatch")
         cmd.add_argument("--understanding", help="the host's public interpretation, constraints and next action")
-        cmd.add_argument("-f", "--prompt-file")
-        cmd.add_argument("-C", "--cd", default=".")
+        cmd.add_argument("-f", "--prompt-file", help="Read the prompt from this text file.")
+        cmd.add_argument("-C", "--cd", default=".", help="Working directory for the task and its project settings.")
         cmd.add_argument("--context", action="append", help="additional context file")
         cmd.add_argument("--native", action="store_true", help="host is ready to dispatch native subagents from live events")
         readable.arguments(cmd)
         if name in ("discuss", "plan"):
             cmd.add_argument("--draft", help="proposal to review")
         if name in ("discuss", "review"):
-            cmd.add_argument("--purpose", default="plan" if name == "discuss" else "work")
+            cmd.add_argument("--purpose", default="plan" if name == "discuss" else "work", help="Configured group name. See foreman config panels for discuss (default plan), or foreman config reviews for review (default work).")
         if name == "do":
-            cmd.add_argument("--tier", choices=("low", "medium", "high", "ultra"))
-            cmd.add_argument("--mode", choices=("read", "write"), default="write")
+            cmd.add_argument("--tier", choices=("low", "medium", "high", "ultra"), help="Routing tier for the default executor (default from workflow.tier).")
+            cmd.add_argument("--mode", choices=("read", "write"), default="write", help="Outer permission limit for every stage (default write).")
         cmd.set_defaults(fn=capability)
     cmd = sub.add_parser("audit", help="view decisions or correct an exact decision in configuration")
-    cmd.add_argument("action", nargs="?", choices=("list", "fix"), default="list")
-    cmd.add_argument("identifier", nargs="?")
-    cmd.add_argument("decision", nargs="?", choices=("yes", "no"))
-    cmd.add_argument("--kind")
+    cmd.add_argument("action", nargs="?", choices=("list", "fix"), default="list", help="Operation to perform from the choices shown.")
+    cmd.add_argument("identifier", nargs="?", help="Audit record ID for fix.")
+    cmd.add_argument("decision", nargs="?", choices=("yes", "no"), help="Correct the identified decision to yes or no.")
+    cmd.add_argument("--kind", help="Filter by recorded decision kind, e.g. discussion, stage, work or scratch.")
     cmd.add_argument("--since", help="audit lookback, e.g. 12h or 7d")
-    cmd.add_argument("--uncertain", action="store_true")
-    cmd.add_argument("--project", action="store_true")
+    cmd.add_argument("--uncertain", action="store_true", help="Show decisions that have no definite verdict.")
+    cmd.add_argument("--project", action="store_true", help="Apply the change to project settings.")
     cmd.set_defaults(fn=audit_command)
     cmd = sub.add_parser("questions", help="inspect a pending chair, reviewer or workflow question")
     work = sub.add_parser("work", help="claim and execute one offered native subagent task")
-    work.add_argument("id")
+    work.add_argument("id", help="Ticket ID from a native dispatch event.")
     work.set_defaults(fn=lambda a: sys.exit(native.work(a.id)))
-    cmd.add_argument("id", nargs="?")
+    cmd.add_argument("id", nargs="?", help="Host question ID from foreman questions.")
     cmd.set_defaults(fn=questions)
     cmd = sub.add_parser("reply", help="answer one pending host question")
-    cmd.add_argument("id")
-    cmd.add_argument("text", nargs="+")
+    cmd.add_argument("id", help="Host question ID from foreman questions.")
+    cmd.add_argument("text", nargs="+", help="Answer to deliver to the waiting host question.")
     cmd.set_defaults(fn=lambda a: hostbridge.reply(a.id, " ".join(a.text)))
     cmd = sub.add_parser("supervise", help="attach supervision to a running conversation")
-    cmd.add_argument("name")
+    cmd.add_argument("name", help="Conversation name from foreman sessions.")
     cmd.set_defaults(fn=attach)
 
 
@@ -69,6 +69,11 @@ def questions(args):
     if args.id and args.id not in items:
         raise ValueError("no such pending host question")
     print(json.dumps(items[args.id] if args.id else items, ensure_ascii=False, indent=2))
+    for identifier in ([args.id] if args.id else items):
+        if items[identifier].get("answer") is None:
+            print(f'Answer with: foreman reply {identifier} "<answer>"', file=sys.stderr)
+    if not items:
+        print("No pending host questions. For tool permissions, see foreman approvals.", file=sys.stderr)
 
 
 def audit_command(args):

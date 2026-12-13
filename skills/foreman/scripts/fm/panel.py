@@ -167,8 +167,23 @@ def review_batch(config, providers, job, purpose, questions):
     return result
 
 
+def ask_chair(config, job, purpose, settings, pool, active, instruction, transcript, schema=None, host=None):
+    """Ask the configured host or first available panel chair."""
+    if settings.get("chair", "first") == "host":
+        if host:
+            return host(instruction, transcript)
+        context = readable.render(config, roles.fixed_context(job), transcript, instruction)
+        return hostbridge.ask(job, context, [], settings.get("timeout_seconds", config["default_timeout_seconds"]))
+    for seat in active + [s for s in pool if s not in active]:
+        value = roles.ask(config, job, purpose + "-chair", seat.words(), instruction, transcript, seat=seat,
+                          schema=schema, kind=parallel.role_kind(purpose, "discussion"))
+        if value:
+            return value
+    return None
+
+
 def discuss(config, providers, job, purpose, question, draft=None, settings=None, host=None,
-            proposal_schema=None, validate=None):
+            proposal_schema=None, validate=None, incumbents=()):
     """Seek agreement on a concrete draft. Active dissent returns to the next round unchanged."""
     settings = config["panels"][purpose] if settings is None else settings
     pool = members.seats(config, providers, settings["members"])
@@ -189,19 +204,9 @@ def discuss(config, providers, job, purpose, question, draft=None, settings=None
         return {"status": status, "draft": proposal, "rounds": rounds, "unavailable": skipped}
 
     def chair(instruction):
-        if chairman == "host":
-            if host:
-                return host(instruction, transcript)
-            context = readable.render(config, roles.fixed_context(job), transcript, instruction)
-            return hostbridge.ask(job, context, [], settings.get("timeout_seconds", config["default_timeout_seconds"]))
-        for seat in active + [s for s in pool if s not in active]:
-            value = roles.ask(config, job, purpose + "-chair", seat.words(), instruction, transcript, seat=seat,
-                              schema=proposal_schema, kind=parallel.role_kind(purpose, "discussion"))
-            if value:
-                return value
-        return None
+        return ask_chair(config, job, purpose, settings, pool, active, instruction, transcript, proposal_schema, host)
 
-    active = []
+    active = list(incumbents)
     if not draft:
         draft = chair(question + "\nPropose a concrete answer with its basis. Respect the scope and constraints.")
     if not draft:

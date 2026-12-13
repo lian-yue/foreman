@@ -218,6 +218,10 @@ foreman watch NAME --dialogue -f
 foreman watch NAME --json --after 0 -f
 ```
 
+讨论从传入的草案或主席起草的一版开始。成员分别给出理由和修改意见，主席可以在下一轮综合相容的修改。使用 `do` 时，已有框架、API 或明确做法能确定的阶段可以直接执行。尚未确定的阶段由主席结合前序结果判断。存在实质分歧或多种可行方向时，规划组中至少两家厂商、两种模型先分别只读提案，再共同审阅候选。主席说明筛选理由，可以选定一种或综合相容的部分。讨论收敛后按选定方案执行并沿用阶段验收。提案成员不足或讨论未能收敛时，该阶段会停止。
+
+等待时按输出中的标识处理。普通执行成员提问用 `send NAME "回答"`，`questions` 列出的主持问题用 `reply ID "回答"`，`approvals` 列出的工具权限请求用 `approve NAME ID` 或 `deny NAME ID`。
+
 实时记录显示任务原文、选用的成员、公开发言、阶段决定及最终回答。JSON 事件带父任务、成员、根任务和续读位置。有原生子代理工具的宿主可用 `--native` 启动协调任务，接收派发事件，在原生子代理里执行 `foreman work TICKET`。同一成员任务只领取一次，超时未领取时由 Foreman 自行执行。终端和桌面使用相同的事件协议。编排运行时可用 `foreman send NAME "补充要求"` 插话，`--now` 会请求正在执行的成员立即处理。原生子任务的展示位置由宿主决定。可查阅三家的子代理说明。[Claude Code](https://code.claude.com/docs/en/sub-agents)、[Codex](https://developers.openai.com/codex/subagents/) 和 [Antigravity](https://antigravity.google/docs/subagents)。
 
 通过对话改配置时，宿主调用 `foreman config`。例如 `foreman config reviews.approval.max_members 3 --project` 修改项目上限，`foreman config --unset reviews.approval.max_members --project` 恢复继承值。用 `config panels`、`reviews`、`context`、`scratch`、`display`、`supervise`、`workflow` 可查看对应设置。最大人数、轮数、上下文预算都是上限；配置的最低人数、模型数、公司数按可用成员计算。目录判定默认缓存一小时。命令审批默认只管本次；设置 `approval.cache_minutes` 后，同一任务、作用域、规则下的相同请求可复用结果。用 `foreman audit` 查依据，用 `foreman audit fix ID yes|no` 将纠错写入配置。

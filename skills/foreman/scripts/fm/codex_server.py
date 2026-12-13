@@ -196,7 +196,10 @@ def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
         if job.resume and job.resume != "last":
             started = client.call("thread/resume", dict(settings, threadId=job.resume), timeout=120)
         else:
-            started = client.call("thread/start", settings, timeout=120)
+            # Nothing resumes a single-turn run: its thread is not saved (saved ones show up in
+            # Codex's session lists).
+            started = client.call("thread/start", dict(settings, ephemeral=True) if getattr(job, "single_turn", False)
+                                  else settings, timeout=120)
         tid = (started.get("thread") or {}).get("id") or started.get("threadId") or job.resume
         res.session = tid
         on_session(tid)

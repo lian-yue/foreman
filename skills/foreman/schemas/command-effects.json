@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "writes": {"type": "boolean"},
+    "paths": {"type": "array", "items": {"type": "string"}},
+    "unbounded": {"type": "boolean"},
+    "reason": {"type": "string"}
+  },
+  "required": ["writes", "paths", "unbounded", "reason"],
+  "additionalProperties": false
+}

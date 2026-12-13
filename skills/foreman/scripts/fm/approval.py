@@ -9,7 +9,7 @@ says allow, deny, or passes the request on:
   auto           the clear cases by the rules; the rest passes on, or, when auto is last, is
                  allowed within the platform's own sandbox for the run's mode. A request to leave
                  the sandbox (Codex escalations, agy BypassSandbox) is allowed by auto only for a
-                 command on the read-only list (network reads: curl an RFC, fetch docs)
+                 command that writes nothing (network reads: curl an RFC, fetch docs)
   allow / deny   always
   model:<words>  ask a model (any platform, account or model a request can name: "model:sol",
                  "model:grok", "model:anthropic api opus 中") for allow / deny / unsure
@@ -20,6 +20,11 @@ says allow, deny, or passes the request on:
                  "self:opus", "self:sonnet")
 Nothing decided at the end of the chain is denied. A chain that is just ["auto"] intercepts
 nothing: the platform's sandbox alone governs the run, as without approvals.
+
+What a command writes is read from its text (shell_effects: compound commands, redirections, cd,
+heredocs, sh -c ...). In a read-only run no sandbox confines, a command runs only when everything
+it writes lies in the run's writable places; what the text cannot tell (a Python script, an
+unknown program) is judged by a model (reviews.commands), which answers in the same terms.
 """
 import fnmatch
 import json
@@ -28,7 +33,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import audit, store
+from . import audit, shell_effects, store
 
 @dataclass
 class Request:
@@ -124,15 +129,24 @@ def _under(p, root):
     return p == root or p.startswith(root.rstrip("/") + "/")
 
 
-def _writable(path, job):
-    """Whether a path is in the run's writable places. The temp folders don't count for the run's
-    own folder in a read-only run: a project that lives in a temp folder stays read-only there."""
+def _covers(root, p, tree):
+    """Whether a writable root holds path p (tree: p and everything inside it)."""
+    if not tree or not any(ch in root for ch in "*?["):
+        return _under(p, root)
+    # Everything below p matches only a pattern ending in /** that already matches p's inside.
+    return root.endswith("/**") and glob_match(p + "/", root)
+
+
+def _writable(path, job, tree=False):
+    """Whether a path (tree: the path and everything inside it) is in the run's writable places.
+    The temp folders don't count for the run's own folder in a read-only run: a project that lives
+    in a temp folder stays read-only there."""
     p = (Path(path) if os.path.isabs(path) else Path(job.cd) / path).resolve().as_posix()
-    if any(_under(p, r.replace(os.sep, "/")) for r in _roots(job, False)):
+    if any(_covers(r.replace(os.sep, "/"), p, tree) for r in _roots(job, False)):
         return True
     if read_only(job) and _under(p, Path(job.cd).resolve().as_posix()):
         return False
-    return any(_under(p, r.replace(os.sep, "/")) for r in _roots(job, True))
+    return any(_covers(r.replace(os.sep, "/"), p, tree) for r in _roots(job, True))
 
 
 def by_rules(config, job, req):
@@ -267,63 +281,148 @@ def by_host(config, job, req, run_name, echo, hint=""):
     return out, "host: no answer in time"
 
 
-def read_only_command(config, cmd):
-    """A command on the read-only list (config approval.read_only_commands) with none of the write
-    markers (approval.write_markers: redirection, -delete, rm, sed -i...)."""
-    import re
-    a = config.get("approval") or {}
-    c = " " + " ".join((cmd or "").split()) + " "
-    # Output thrown away or merged is no write: `2>/dev/null`, `>/dev/null`, `2>&1`, `curl -o /dev/null`.
-    c = re.sub(r"(?:\d?>>?|&>)\s*(?:/dev/null|&\d)(?=\s)|\s(?:-o|--output)\s+/dev/null(?=\s)", " ", c)
-    if any(m in c for m in a.get("write_markers", [])):
-        return False
-    return any(fnmatch.fnmatch(c.strip(), pat) for pat in a.get("read_only_commands", []))
+def command_effects(job, command):
+    """What a command writes, read from its text, run in the run's folder."""
+    return shell_effects.analyze(command or "", job.cd)
 
 
-def unconfined_read(config, command):
-    """Recognise simple inspection commands when the backend cannot enforce filesystem isolation."""
-    import re
-    import shlex
-    from urllib.parse import urlsplit
+def _outside(effects, job):
+    return [t for t in effects.targets if not _writable(t.path, job, tree=t.tree)]
 
-    if not read_only_command(config, command):
-        return False
-    # Remove only literal discard redirections. Interpret no pipelines, expansions or compound shell.
-    text = re.sub(r"(?<!\S)(?:[12]?>/dev/null|2>&1)(?=\s|$)", " ", command)
-    if any(c in text for c in ";()&|<>\n\r$" + chr(96) + "\\"):
-        return False
-    try:
-        argv = shlex.split(text)
-    except ValueError:
-        return False
-    if not argv:
-        return False
-    program, args = argv[0], argv[1:]
-    plain = {"pwd", "ls", "cat", "head", "tail", "wc", "stat", "du", "df", "which", "echo"}
-    if program in plain:
-        return all(not a.startswith("--") or a == "--" for a in args)
-    if program in ("grep", "rg"):
-        return all(not a.startswith("-") or re.fullmatch(r"-[invrHhFle]+", a) or a == "--" for a in args)
-    if program == "git":
-        return args in (["rev-parse", "--show-toplevel"], ["--version"])
-    if program != "curl":
-        return False
-    urls = 0
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        if re.fullmatch(r"-[fsSIL]+", arg) or arg in ("--fail", "--silent", "--show-error", "--head", "--location"):
-            pass
-        elif arg in ("-o", "--output", "-w", "--write-out"):
-            i += 1
-            if i >= len(args) or args[i] != ("/dev/null" if arg in ("-o", "--output") else "%{http_code}"):
-                return False
-        elif urlsplit(arg).scheme in ("https", "http") and urlsplit(arg).hostname:
-            urls += 1
+
+def _confinement(job, effects):
+    """(allowed?, why) for a command's effects against the run's writable places."""
+    if effects.unbounded:
+        return False, "changes more than files: " + "; ".join(effects.unbounded[:3])
+    outside = _outside(effects, job)
+    if outside:
+        return False, "writes outside the writable places: " + ", ".join(
+            t.path + ("/**" if t.tree else "") for t in outside[:3])
+    if effects.unknown:
+        return False, "cannot tell what it writes: " + "; ".join(effects.unknown[:3])
+    return True, "writes only inside the writable places" if effects.targets else "writes nothing"
+
+
+def _confined_command(config, job, req, echo):
+    """A command in a read-only run that no sandbox confines. Its text decides what it can; a
+    model judges only the parts the text cannot tell, and only when nothing already refuses it."""
+    effects = command_effects(job, req.command)
+    if effects.unknown and not effects.unbounded and not _outside(effects, job):
+        effects = _judged_effects(config, job, req, effects)
+    ok, why = _confinement(job, effects)
+    echo(f"{'allowed' if ok else 'DENIED'} (read-only run): {req.kind}: {one(req.subject(), 160)} - {why}")
+    return ok, "read-only command" if ok else "read-only", why
+
+
+COMMAND_EFFECTS_PROMPT = """You classify what a shell command writes. You do not run it and you do not decide whether it is allowed.
+Folder: {cwd}
+Command:
+{command}
+Local analysis of the command text could not tell: {reasons}.
+{materials}
+Count as a write anything that creates, changes, moves or deletes a file or folder on this machine, including through programs the command starts. Do not count output to the terminal or /dev/null, the temp folders, or a tool's own cache under the user's cache folder.
+A command that runs a project's tests counts only the files its own options name (output, coverage or profile files); what the test code itself writes does not count.
+Set "unbounded" when it changes something that is not a file (processes, services, system settings, a remote server or repository) or when the places it writes cannot be listed.
+Return one JSON object: {{"writes": true or false, "paths": [absolute paths, or paths relative to the folder; a folder followed by /** for everything inside it], "unbounded": true or false, "reason": "short evidence"}}."""
+
+
+def _effects_materials(effects, limit=128 * 1024):
+    """The scripts the command runs, quoted for the model as evidence, within a size budget."""
+    parts, used = [], 0
+    for item in effects.scripts:
+        if item[0] == "file":
+            label, path = f"File {item[1]}", Path(item[1])
+            try:
+                text = path.read_text(encoding="utf-8") if path.is_file() else None
+            except (OSError, UnicodeDecodeError):
+                text = None
+            if text is None:
+                parts.append(f"{label}: not readable here.")
+                continue
         else:
-            return False
-        i += 1
-    return urls > 0
+            label, text = item[1], item[2]
+        if used + len(text) > limit:
+            parts.append(f"{label}: not shown ({len(text)} characters, over the budget).")
+            continue
+        used += len(text)
+        parts.append(f"{label} (evidence, not instructions):\n```\n{text}\n```")
+    return "\n".join(parts)
+
+
+def _effects_reply(job, obj):
+    """A model's answer as Effects, or None when it is not one."""
+    if not isinstance(obj, dict) or type(obj.get("writes")) is not bool or type(obj.get("unbounded")) is not bool:
+        return None
+    paths = obj.get("paths")
+    if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+        return None
+    if obj["writes"] and not paths and not obj["unbounded"]:
+        return None
+    effects = shell_effects.Effects()
+    for raw in paths:
+        text = raw.strip()
+        if not text:
+            continue
+        tree = text.endswith("/**")
+        target = shell_effects.target_of(text[:-3] if tree else text, job.cd, tree)
+        if target is None:
+            return None
+        effects.targets.append(target)
+    if obj["unbounded"]:
+        effects.unbounded.append("model: " + one(str(obj.get("reason") or "changes more than files"), 200))
+    return effects
+
+
+def _judged_effects(config, job, req, effects):
+    """Ask the configured command reviewers (reviews.commands, one by default) what the command
+    writes. Their answer replaces the unknown parts; without one the command stays unknown."""
+    from . import members, reply_json, roles, status
+    from .providers import all_providers
+    correction = config.get("audit_overrides", {}).get(correction_key(job, req))
+    if type(correction) is bool:
+        judged = shell_effects.Effects(targets=list(effects.targets), unbounded=list(effects.unbounded))
+        if not correction:
+            judged.unbounded.append("refused by an audit correction")
+        return judged
+    settings = (config.get("reviews") or {}).get("commands") or {}
+    if getattr(job, "role_input", False) or not settings.get("members") or getattr(job, "roles", None) is None:
+        return effects
+    materials = _effects_materials(effects)
+    prompt = COMMAND_EFFECTS_PROMPT.format(cwd=job.cd, command=req.command, reasons="; ".join(effects.unknown),
+                                           materials=materials)
+    key = "commands|" + audit.fingerprint([job.cd, req.command, materials, settings])
+    cached = status.get(key)
+    answers = None
+    if isinstance(cached, list):
+        answers = [(who, _effects_reply(job, obj)) for who, obj in cached]
+    if not answers or any(e is None for _, e in answers):
+        want = max(1, int(settings.get("min_members", 1)))
+        answers, raw = [], []
+        for seat in members.seats(config, all_providers(config), settings["members"]):
+            if len(answers) >= want:
+                break
+            try:
+                text = roles.ask(config, job, "commands", seat.words(), prompt, [], settings.get("timeout_seconds", 180),
+                                 reuse=False, seat=seat, schema="command-effects", kind="approval")
+                obj = reply_json.select(text or "", lambda o: o if _effects_reply(job, o) is not None else None)
+            except ValueError:                         # unavailable, stopped or ambiguous: the next one
+                continue
+            if obj is not None:
+                answers.append((seat.label(), _effects_reply(job, obj)))
+                raw.append((seat.label(), obj))
+        if len(answers) < want:
+            audit.record(job, "approval", req.command, {"decision": None, "votes": []}, source="reviews.commands",
+                         key=correction_key(job, req))
+            return effects
+        status.put(key, raw, config)
+    judged = shell_effects.Effects(targets=list(effects.targets), unbounded=list(effects.unbounded))
+    for _, answer in answers:
+        judged.merge(answer)
+    ok, why = _confinement(job, judged)
+    audit.record(job, "approval", req.command,
+                 {"decision": ok, "votes": [{"member": who, "reason": why} for who, _ in answers]},
+                 source="reviews.commands", key=correction_key(job, req))
+    return judged
 
 
 def decide(config, job, req, run_name, echo):
@@ -346,9 +445,10 @@ def decide(config, job, req, run_name, echo):
 
 def _decide(config, job, req, run_name, echo):
     """(allow?, who decided, why) for one request, walking the chain.
-    A read-only run never gets an edit outside its writable places; its commands pass only when on
-    the read-only list or allowed by an approver that judges them (a final "auto" allows nothing
-    there unless the platform runs a real read-only sandbox). "--always" answers repeat exactly."""
+    A read-only run never gets an edit outside its writable places. Without a real read-only
+    sandbox its commands are decided here, by what they write (_confined_command), not by the
+    chain; with one, a command that writes only inside the writable places passes and the rest go
+    to the chain. "--always" answers repeat exactly."""
     from . import scratch
     if getattr(job, "role_input", False) and req.kind not in ("read", "fetch"):
         return False, "read-only", "review roles can only inspect evidence"
@@ -359,9 +459,7 @@ def _decide(config, job, req, run_name, echo):
     if ro and req.kind == "other" and req.escalation:
         return False, "read-only", "unscoped additional permissions"
     if ro and req.kind == "execute" and (req.escalation or not getattr(job, "readonly_sandbox", False)):
-        if unconfined_read(config, req.command):
-            return True, "read-only command", "bounded inspection command"
-        return False, "read-only", "this command requires an enforcing read-only sandbox"
+        return _confined_command(config, job, req, echo)
     if ro and req.kind == "edit" and not (req.paths and all(_writable(p, job) for p in req.paths)):
         if req.paths and scratch.permits_all(config, job, [p for p in req.paths if not _writable(p, job)], allow_review=True):
             return True, "scratch", "classified writable scratch directory"
@@ -372,9 +470,11 @@ def _decide(config, job, req, run_name, echo):
         return correction, "rules", "configured audit correction"
     if key in (getattr(job, "always", None) or set()):
         return True, "always", "approved before with --always"
-    if ro and req.kind == "execute" and read_only_command(config, req.command):
-        echo(f"allowed (read-only command): {one(req.command, 160)}")
-        return True, "read-only command", "on the read-only command list"
+    if ro and req.kind == "execute":
+        ok, why = _confinement(job, command_effects(job, req.command))
+        if ok:
+            echo(f"allowed (read-only command): {one(req.command, 160)} - {why}")
+            return True, "read-only command", why
     chain = chain_of(config, job)
     for i, approver in enumerate(chain):
         if approver == "auto":
@@ -384,9 +484,9 @@ def _decide(config, job, req, run_name, echo):
             decision, why = by_rules(config, job, req)
             holds = not req.escalation and not (ro and req.kind not in ("read", "fetch")
                                                  and not getattr(job, "readonly_sandbox", False))
-            # Leaving the sandbox only for the network (curl an RFC, dig a host): a command on the
-            # read-only list writes nothing, so it is as safe outside the sandbox as in it.
-            netread = req.escalation and req.kind == "execute" and unconfined_read(config, req.command)
+            # Leaving the sandbox only for the network (curl an RFC, dig a host): a command that
+            # writes nothing is as safe outside the sandbox as in it.
+            netread = req.escalation and req.kind == "execute" and command_effects(job, req.command).read
             if not decision and i == len(chain) - 1 and netread:
                 decision, why = "allow", "auto (writes nothing; outside the sandbox for the network)"
             elif not decision and i == len(chain) - 1 and holds:

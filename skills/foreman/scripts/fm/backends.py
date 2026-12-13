@@ -262,6 +262,8 @@ def codex_cmd(args, model, run_dir, prompt):
             cmd += [f"--image={img}"]          # -i takes several values and would eat the "-"
         return cmd + (["--last"] if args.resume == "last" else [args.resume]) + ["-"], prompt
     cmd = ["codex", "exec"] + common + ["-C", args.cd]
+    if getattr(args, "single_turn", False):
+        cmd.append("--ephemeral")          # nothing resumes it: save no session files
     for d in args.add_dir or []:
         cmd += ["--add-dir", d]
     for img in args.image or []:
@@ -425,6 +427,10 @@ def claude_cmd(args, model, run_dir, prompt):
     else:
         args.preset_session = str(uuid.uuid4())
         cmd += ["--session-id", args.preset_session]
+    if getattr(args, "single_turn", False):
+        # Nothing resumes a single-turn run, so its transcript is not saved (saved ones show up
+        # as conversations in Claude's session lists).
+        cmd += ["--no-session-persistence"]
     if args.schema:
         cmd += ["--json-schema", Path(args.schema).read_text(encoding="utf-8")]
     if getattr(args, "budget_cap", None):
