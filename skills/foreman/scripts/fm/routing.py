@@ -89,6 +89,8 @@ def unavailable(config, state, cand, model_id=None, *, snapshot=None):
         return "paused"
     if not p.installed():
         return f"{p.binary} not installed"
+    if p.kind == "relay":
+        return p.offline_reason(cand.account)       # live: the relay must know the account
     if p.kind == "api":
         if not p.key(cand.account):
             return "no API key"

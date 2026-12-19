@@ -15,6 +15,22 @@ Foreman 让宿主智能体跨平台派活、讨论和评审，也可以按阶段
 
 Grok 和 Cursor 已支持，但默认关闭（`platforms.<名称>.enabled`）。
 
+
+## 中继：Dot 和其它智能体
+
+三条命令（也可以直接对装了本技能的智能体说）：
+
+```
+foreman relay deploy p2                          # 帮我把中继安装到 p2：安装中继，打印凭据
+foreman relay connect 凭据                        # 以发送端接入 凭据：本机发送任务
+foreman relay connect 凭据 dot work               # 订阅 凭据 作为 dot 账号 work：常驻接收端
+```
+
+之后 `dot`（也可写 `chatgpt dot`、`openai dot`、`gpt dot`）和其它平台一样用：`foreman run --use "dot astra 高" "任务"`
+会流式显示接收端的输出；加 `--async` 立即返回任务和对话 ID；`foreman send 名称` 继续同一对话；`foreman relay status|tail|cancel 任务ID`。
+中继只用一个端口的明文 HTTP，内容用 Oblivious HTTP（RFC 9458，HPKE RFC 9180）加密、RFC 9421 Ed25519 签名；共用一个凭据，不需要证书。
+任何智能体只靠配置即可成为接收端平台。详见 [中继](docs/relay.md)。
+
 ## 能做什么
 
 - **按难度路由**：低 / 中 / 高 / 超难四档，每档是一串「平台 + 模型 + 强度」，各带整数 `priority`（0 = 不启用）。数字小的先用；同级的按任务均衡分配，一个对话始终留在开始它的那个目标上。

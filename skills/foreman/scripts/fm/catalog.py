@@ -27,6 +27,12 @@ def _catalog(config, provider, account=None, fresh=False, signal=None):
     names = [account] if account else [n for n, _ in accounts.accounts(config, provider)]
     errors = []
     for name in names:
+        if getattr(provider, "live_catalog", False):
+            try:
+                return name, provider.catalog(name), False
+            except RuntimeError as e:
+                errors.append(f"{name}: {str(e)[:300]}")
+                continue
         key = f"catalog|{provider.name}/{name}"
         if not fresh and not signal:
             hit = status.get(key)

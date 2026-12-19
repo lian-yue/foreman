@@ -22,6 +22,23 @@ Foreman lets a host agent delegate tasks across providers, hold a discussion, re
 
 Grok and Cursor are supported but turned off by default (`platforms.<name>.enabled`).
 
+
+## Relay: Dot and other agents
+
+Three one-liners (or say them to an agent with the skill):
+
+```
+foreman relay deploy p2                          # 帮我把中继安装到 p2: installs the relay, prints the credential
+foreman relay connect CREDENTIAL                 # 以发送端接入 CREDENTIAL: this machine sends tasks
+foreman relay connect CREDENTIAL dot work        # 订阅 CREDENTIAL 作为 dot 账号 work: resident receiver
+```
+
+`dot` (also `chatgpt dot`, `openai dot`, `gpt dot`) is then a platform like the others: `foreman run --use "dot astra 高" "task"`
+streams the receiver's output; `--async` returns the task and conversation IDs at once; `foreman send NAME` continues the
+conversation; `foreman relay status|tail|cancel TASK_ID`. The relay is plain HTTP on one port with Oblivious HTTP (RFC 9458,
+HPKE RFC 9180) encryption and RFC 9421 Ed25519 signatures; one shared credential, no certificates. Any agent can be a receiver
+platform through config alone. See [Relay](docs/relay.md).
+
 ## What it does
 
 - **Routing by difficulty.** Four tiers (low, medium, high, ultra); each is a list of provider + model + effort entries with an integer `priority` (0 = off). Lower priorities are tried first; candidates with the same priority share the work per task, and a conversation stays where it started.

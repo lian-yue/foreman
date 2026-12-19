@@ -9,6 +9,22 @@ You dispatch: judge the task, pick a difficulty tier (or what the user named), w
 
 Run it as `python3 <this skill's folder>/scripts/foreman.py` (below: `foreman`). Grok and Cursor are turned off by default (`foreman config platforms.grok.enabled true` turns one on). Python 3.9+; nothing else to install for the CLI platforms.
 
+## Relay: Dot and other agents
+
+Tasks for relay platforms (`dot`, also `chatgpt dot`, `openai dot`, `gpt dot`; any `platforms.NAME` with `"kind": "relay"`) go through the owner's encrypted relay to a receiver agent and stream back. Do these requests without asking (HOST, CREDENTIAL, PLATFORM, ACCOUNT are whatever the owner named; a saved relay name or host works wherever a credential does; the commands need `cryptography`, install it with `python3 -m pip install --user cryptography` if Foreman says it is missing):
+
+| The owner says | Run |
+| --- | --- |
+| 帮我把中继安装到 HOST / install (deploy) the relay on HOST (ssh alias, user@host, host:port) | `foreman relay deploy HOST`, then show the printed credential and lines |
+| 以发送端接入 CREDENTIAL / connect as a sender to CREDENTIAL | `foreman relay connect CREDENTIAL` |
+| 订阅 CREDENTIAL 作为 PLATFORM 账号 ACCOUNT / subscribe to CREDENTIAL as PLATFORM account ACCOUNT | start the resident receiver: `foreman relay connect CREDENTIAL PLATFORM ACCOUNT [--models ID,...]` (as below) |
+| 中继的凭据 / the relay credential again | `foreman relay credential --host HOST` |
+| 换中继密钥 / rotate the relay keys | `foreman relay rotate HOST` (old credential stops working) |
+
+Sending: like any platform, `foreman run --use "dot [ACCOUNT] [MODEL] [EFFORT]" "task"` (streams output, then the report) or with `--async` (prints task and conversation IDs at once); `foreman send NAME` continues the conversation; `foreman relay status|tail|cancel TASK_ID`; `foreman status dot` / `foreman models dot`. A task waits in the relay until a receiver of its account is online. Never substitute another platform for a named relay platform.
+
+When you are the receiver (after 订阅/subscribe): run ONE resident receiver in the background and keep it running, stdin held open (e.g. `exec 3<>FIFO`), stdout to a file you follow with `tail -n +1 -f`. It prints a `ready` line (its `rules` are the contract), then `task` lines. For each task line, at once: dispatch it to a subagent with exactly its model and effort (one subagent per `conversation_id`; `previous_agent_id` set means send it to that same subagent), then go back to reading — never wait for a task to finish, never dispatch a task_id twice. Push output as it is produced on the receiver's stdin, `{"task_id","conversation_id","seq":N,"output":"..."}` with seq 1, 2, 3... per task, then exactly one `{"task_id","conversation_id","answer":"...","agent_id":"..."}` (or `"done":true`) or `{"task_id","conversation_id","error":"..."}`; both IDs always from that task's own line (a wrong conversation_id is refused). Check your subagents every few minutes and push their progress. On a `cancel` line stop that subagent. The same pushes work from any shell: `foreman relay output|done|fail TASK_ID --conversation-id ID [--seq N] < text`. If you only run in turns: wake every 5 minutes, block on the stream 315 s per turn (285 s if turns cannot overlap), resume after the last line read, first push results of tasks dispatched earlier. After Foreman is updated, restart completely: stop the receiver and its `tail -f`, start fresh files, a new receiver and a new `tail -f`. Never print the credential into shared logs. Details: `docs/relay.md` in this package.
+
 ## Choose the capability and surface
 
 Before acting, tell the owner in your own words what outcome they want, the important scope or constraints, and what you will do next. Give a short public rationale for material choices. Proceed when the ordinary meaning is clear. When the owner changes a requirement, state its impact before continuing. Pass that short summary as `--understanding TEXT` to the chosen Foreman command so the same understanding appears in the task's live conversation. Keep it separate from the final deliverable and the owner's authoritative requirements.
