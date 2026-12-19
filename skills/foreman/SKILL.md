@@ -15,7 +15,7 @@ Tasks for relay platforms (`dot`, also `chatgpt dot`, `openai dot`, `gpt dot`; a
 
 | The owner says | Run |
 | --- | --- |
-| 帮我把中继安装到 HOST / install (deploy) the relay on HOST (ssh alias, user@host, host:port) | `foreman relay deploy HOST`, then show the printed credential and lines |
+| 帮我把中继安装到 HOST（绑定域名 NAME:PORT）/ install (deploy) the relay on HOST (ssh alias, user@host, host:port), bound to NAME:PORT | `foreman relay deploy HOST` (a DNS name or port to bind: `--url http://NAME:PORT`), then show the printed credential and lines |
 | 以发送端接入 CREDENTIAL / connect as a sender to CREDENTIAL | `foreman relay connect CREDENTIAL` |
 | 订阅 CREDENTIAL 作为 PLATFORM 账号 ACCOUNT / subscribe to CREDENTIAL as PLATFORM account ACCOUNT | start the resident receiver: `foreman relay connect CREDENTIAL PLATFORM ACCOUNT [--models ID,...]` (as below) |
 | 中继的凭据 / the relay credential again | `foreman relay credential --host HOST` |
