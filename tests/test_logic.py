@@ -435,6 +435,10 @@ class Requests(unittest.TestCase):
         s = self.parse("anthropic api opus 高")
         self.assertEqual((s["provider"], s["family"]), ("anthropic-api", "opus"))
         self.assertEqual(self.parse("gemini api carbon 中")["provider"], "gemini-api")
+        for text in ("claude api", "claude-api", "用 claude-api opus"):        # the vendor word names its API too
+            self.assertEqual(self.parse(text)["provider"], "anthropic-api", text)
+        self.assertEqual(self.parse("gpt-api")["provider"], "openai-api")
+        self.assertIn("claude-api", self.providers["anthropic-api"].aliases)
 
     def test_equal_priority_balances_per_task(self):
         cands = [c for c in routing.tier_candidates(self.config, self.providers, "medium")

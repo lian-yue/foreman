@@ -23,7 +23,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import parallel, store
+from . import models, parallel, store
 
 REAL_HOME = Path(os.path.expanduser("~"))
 MAIN = "main"
@@ -727,6 +727,13 @@ def all_providers(config):
         out[cls.name] = cls(config)
     for name in config.get("apis", {}):
         out[name] = Api(config, name)
+    # "<vendor word>-api" (claude-api, gpt-api, grok-api) names that vendor's API, as "claude api"
+    # does in a request: the first API of the vendor, unless an API is configured under that name.
+    for word, vendor in models.VENDOR_WORDS.items():
+        alias = f"{word}-api"
+        api = next((p for p in out.values() if p.kind == "api" and p.vendor == vendor), None)
+        if api and alias not in out and alias not in api.aliases:
+            api.aliases += (alias,)
     # Extra names for a platform (config "aliases": {"claude": ["anthropic-cli"]}); the vendor words
     # (gpt, openai, anthropic, gemini...) already name each vendor's own platform.
     for name, words in (config.get("aliases") or {}).items():
