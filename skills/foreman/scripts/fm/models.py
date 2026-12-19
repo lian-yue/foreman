@@ -20,6 +20,9 @@ VENDOR_WORDS = {"openai": "openai", "gpt": "openai", "chatgpt": "openai",
                 "google": "google", "gemini": "google",
                 "xai": "xai", "grok": "xai"}
 VERSION_RE = re.compile(r"\d+(?:\.\d+)*")
+# Words a request uses as selectors, never as a model's family ("gpt-5-search-api" is a search model,
+# not the family "api"; "api" in a request picks the vendor's API).
+SELECTOR_WORDS = ("api",)
 
 
 def parts(model_id):
@@ -53,7 +56,7 @@ def families_of(model_id):
     """The words naming the model's family: 'gpt-6.2-sol' -> {'sol'}, 'grok-4.7' -> {'grok'},
     'claude-fable-5-1-thinking-high' -> {'fable'}, 'gpt-oss-120b-medium' -> {'oss'}."""
     out = set()
-    words = [p for p in parts(model_id) if not VERSION_RE.fullmatch(p)
+    words = [p for p in parts(model_id) if not VERSION_RE.fullmatch(p) and p not in SELECTOR_WORDS
              and p not in EFFORT_WORDS and p not in VARIANT_WORDS and not re.fullmatch(r"\d+[a-z]", p)]
     for i, w in enumerate(words):
         if i == 0 and w in VENDOR_PREFIX and len(words) > 1:
@@ -70,23 +73,27 @@ def version_key(v):
 def resolve(ids, family, version=None, effort=None, fast=False):
     """The id in `ids` for a family (newest unless a version is given). Ids with a baked-in
     effort must match `effort`, stepping down to the highest one below it the model has.
-    Plain ids win over variants; on Cursor the thinking variant wins; '-fast' only when asked.
+    A plain id (no words beyond family, version, effort, 'thinking' and an asked 'fast') wins over
+    variants ('-mini', '-preview', '-build') whatever their versions; a variant only when the family
+    has no plain id. On Cursor the thinking variant wins; '-fast' only when asked.
     Returns (id, effort_it_runs_at) or raises LookupError with what is available."""
     family = family.lower()
     exact = next((i for i in ids if i.lower() == family), None)
     if exact:
         return exact, baked_effort(exact) or effort
+    # "astra mini" / "astra-mini": every word must name the model; none counts as an extra.
+    asked = [w for w in re.split(r"[\s-]+", family) if w]
     cands = []
     for mid in ids:
         p = parts(mid)
-        if family not in families_of(mid) and family not in p:
+        if not all(w in families_of(mid) or w in p for w in asked):
             continue
         if ("fast" in p) != bool(fast):
             continue
         ver = version_of(mid)
         if version and not (ver == version or (ver or "").startswith(version + ".")):
             continue
-        extras = len([w for w in p if w not in (family, "thinking") and not VERSION_RE.fullmatch(w)
+        extras = len([w for w in p if w not in (*asked, "thinking", "fast") and not VERSION_RE.fullmatch(w)
                       and w not in EFFORT_WORDS and w not in VENDOR_PREFIX])
         cands.append((mid, ver, baked_effort(mid), "thinking" in p, extras))
     if not cands:
@@ -102,7 +109,7 @@ def resolve(ids, family, version=None, effort=None, fast=False):
         below = [e for e in have if LEVELS.index(e) <= LEVELS.index(want)]
         pick = below[-1] if below else have[0]
         cands = [c for c in cands if c[2] == pick]
-    cands.sort(key=lambda c: (tuple(-x for x in version_key(c[1])), not c[3], c[4]))
+    cands.sort(key=lambda c: (c[4] > 0, tuple(-x for x in version_key(c[1])), not c[3], c[4]))
     best = cands[0]
     return best[0], best[2] or effort
 

@@ -20,8 +20,11 @@ from .providers import MAIN
 def accounts(config, provider):
     """[(name, record)] in the order they are tried: priority, then the order they were added."""
     recs = dict(config.get("accounts", {}).get(provider.name, {}))
-    if provider.kind == "cli" and MAIN not in recs:
+    if provider.kind != "api" and MAIN not in recs:
         recs = {MAIN: {}, **recs}
+    if provider.kind == "relay":
+        for name in provider.registered_accounts():   # accounts the relay's receivers registered
+            recs.setdefault(name, {})
     if provider.kind == "api":
         keys = store.read_json(store.KEYS_FILE, {}).get(provider.name) or {}
         for name in keys:

@@ -474,6 +474,49 @@ def run_oneshot(config, job, cand, model, effort, name, prompt):
                    one_line(r.get("error") or "", 600), cost)
 
 
+def run_relay(config, job, cand, model, effort, name, prompt):
+    """A turn sent through the relay to a receiver of a relay platform. The conversation ID is the
+    session: a follow-up carries it and the receiver continues that conversation. The receiver's
+    output streams into the run's progress as it arrives; with --async the turn is only submitted
+    and the run returns the task and conversation IDs at once."""
+    p = cand.provider
+    run_dir = new_turn_dir(name)
+    job.run_name, job.task_summary = name, job.current_request
+    readable.record(run_dir, "Dispatcher", job.current_request)
+    (run_dir / "prompt.md").write_text(prompt, encoding="utf-8")
+    conversation = job.resume or p.new_conversation()
+    background = bool(getattr(job, "background", False))
+    note_session(name, provider=p.name, account=cand.account, model=model, effort=effort, mode=job.mode, cd=job.cd,
+                 run_dir=str(run_dir), pid=os.getpid(), running=not background, session=conversation)
+    progress = run_dir / "progress.log"
+
+    def say(line):
+        with open(progress, "a", encoding="utf-8") as f:
+            f.write(f"[{store.now():%H:%M:%S}] {line}\n")
+
+    say(f"started {cand.label()} -> {model} / {effort} / {job.mode}")
+    start = time.time()
+    with LiveEcho(run_dir, not (job.quiet or getattr(job, "live_dialogue", False))), stop_on_signal():
+        try:
+            kind, answer, error, view = p.run_turn(cand.account, conversation, model, effort, job.mode, prompt,
+                                                   job.timeout or int(config.get("default_timeout_seconds", 1800)),
+                                                   say, background)
+        finally:
+            note_session(name, running=False)
+    if error:
+        say("error: " + one_line(error, 300))
+    res = Result()
+    res.session, res.final = conversation, answer or ""
+    if kind == "submitted":
+        res.final = json.dumps({"task_id": view["task_id"], "conversation_id": conversation, "name": name,
+                                "status": view["status"], "online": view.get("online"),
+                                "tail": f"foreman relay tail {view['task_id']}",
+                                "status_command": f"foreman relay status {view['task_id']}"}, ensure_ascii=False)
+    if error:
+        res.errors.append(error)
+    return Outcome(kind, cand, model, effort, res, run_dir, time.time() - start, one_line(error or "", 600))
+
+
 def attempt(config, job, cand, model, effort, name, prompt):
     """Run one candidate; a rate limit with a short wait is waited out and retried (twice at most)."""
     job.current_request = prompt
@@ -494,7 +537,9 @@ def attempt(config, job, cand, model, effort, name, prompt):
         else:
             prompt = full
     for _ in range(3):
-        if cand.provider.kind == "api" and job.oneshot:
+        if cand.provider.kind == "relay":
+            out = run_relay(config, job, cand, model, effort, name, prompt)
+        elif cand.provider.kind == "api" and job.oneshot:
             out = run_oneshot(config, job, cand, model, effort, name, prompt)
         else:
             out = run_cli(config, job, cand, model, effort, name, prompt)
@@ -653,7 +698,8 @@ def run_task(config, job, cands, prompt, name, quiet=False, follow_up=False):
                 after_quota(config, out)
             mode_label = "oneshot" if job.oneshot and cand.provider.kind == "api" else job.mode
             note_session(name, turns=load_sessions().get(name, {}).get("turns", 0) + 1)
-            append_transcript(name, out, prompt, mode_label)
+            if out.kind != "submitted":
+                append_transcript(name, out, prompt, mode_label)
             # Next turns of the same conversation: messages sent while it ran (not taken by the agent
             # itself), else the answer to a question the agent ended with (consult chain; a question
             # for the dispatcher pauses the run instead).
@@ -702,7 +748,7 @@ def exit_code(out):
         return EXIT_NONE
     if out.question:
         return EXIT_QUESTION
-    return {"ok": EXIT_OK, "quota": EXIT_QUOTA, "auth": EXIT_AUTH}.get(out.kind, EXIT_FAILED)
+    return {"ok": EXIT_OK, "submitted": EXIT_OK, "quota": EXIT_QUOTA, "auth": EXIT_AUTH}.get(out.kind, EXIT_FAILED)
 
 
 def report(out, tried, name, job, state):
@@ -714,6 +760,9 @@ def report(out, tried, name, job, state):
         print("\nUse your own subagent for it (or free one of the above).")
         return
     c, res = out.cand, out.res
+    if out.kind == "submitted":
+        print(res.final)                 # the task runs on; follow it with `foreman relay tail`
+        return
     if job.quiet:
         if out.kind != "ok":
             print(f"foreman: {out.kind}: {out.detail or 'the turn did not complete'}", file=sys.stderr)

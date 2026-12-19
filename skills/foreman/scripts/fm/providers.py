@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -677,6 +678,77 @@ class Agy(Provider):
         return ["all", pool] + [f"family:{f}" for f in families_of(model_id)]
 
 
+class RelayPlatform(Provider):
+    """A platform whose tasks go through the Foreman relay (fm/relay_client.py) to receivers that
+    serve it (`foreman watch <name>`), e.g. ChatGPT Dot. Defined by configuration alone:
+    platforms.<name> with "kind": "relay" (and optionally "vendor", "aliases", "relay", the saved
+    relay to use). Accounts and model IDs are what its receivers registered with the relay."""
+    kind = "relay"
+    live_catalog = True          # the relay's registry is the live truth: never served from the TTL cache
+    binary = ""
+
+    def __init__(self, config, name):
+        self.name = self.backend = name
+        super().__init__(config)
+        self.vendor = self.settings.get("vendor") or ""
+        self.aliases = tuple(dict.fromkeys((name, *(a.lower() for a in self.settings.get("aliases") or ()))))
+        self.relay = self.settings.get("relay")
+        self._seen = None        # (monotonic time, {account: row}, relay error), read at most once a second
+
+    def _registry(self):
+        if self._seen is None or time.monotonic() - self._seen[0] > 1:
+            from . import relay_client
+            try:
+                rows, problem = {r["account"]: r for r in relay_client.registry(self.name, self.relay)}, None
+            except (relay_client.RelayError, RuntimeError) as e:
+                rows, problem = {}, str(e)
+            self._seen = (time.monotonic(), rows, problem)
+        return self._seen[1], self._seen[2]
+
+    def registered_accounts(self):
+        return list(self._registry()[0])
+
+    def online(self, account):
+        return bool(self._registry()[0].get(account, {}).get("online"))
+
+    def offline_reason(self, account):
+        """Why no task can be queued for this account (None: it can; it runs when a receiver is
+        online, and waits in the relay until then)."""
+        rows, problem = self._registry()
+        if problem:
+            return problem
+        if account not in rows:
+            return (f"no receiver has served {self.name}/{account} yet; on the receiving side run: "
+                    f"foreman relay connect CREDENTIAL {self.name} {account}")
+        return None
+
+    def catalog(self, account):
+        why = self.offline_reason(account)
+        if why:
+            raise RuntimeError(why)
+        return list(self._registry()[0][account]["models"])
+
+    def signed_in(self, account):
+        return self.online(account)
+
+    def installed(self):
+        return True              # the relay client is part of Foreman
+
+    def watch(self, accounts, models, timeout):
+        from . import relay_client
+        return relay_client.watch(self.name, accounts, models, timeout, self.relay,
+                                  int(self.settings.get("watch_max_active", 8)))
+
+    def new_conversation(self):
+        return uuid.uuid4().hex
+
+    def run_turn(self, account, conversation, model, effort, mode, task, timeout, say, background=False):
+        """One turn through the relay: (kind, answer, error, view), see relay_client.run_turn."""
+        from . import relay_client
+        return relay_client.run_turn(self.name, account, conversation, model, effort, mode, task, timeout, say,
+                                     background, self.relay)
+
+
 PLATFORMS = (Codex, Claude, Agy, Grok, Cursor)
 
 
@@ -725,6 +797,9 @@ def all_providers(config):
     out = {}
     for cls in PLATFORMS:
         out[cls.name] = cls(config)
+    for name, settings in (config.get("platforms") or {}).items():
+        if isinstance(settings, dict) and settings.get("kind") == "relay" and name not in out:
+            out[name] = RelayPlatform(config, name)
     for name in config.get("apis", {}):
         out[name] = Api(config, name)
     # "<vendor word>-api" (claude-api, gpt-api, grok-api) names that vendor's API, as "claude api"

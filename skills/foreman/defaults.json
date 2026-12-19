@@ -85,7 +85,24 @@
         ".cursor": ["mcp.json", "skills-cursor", "plugins", "rules", "commands", "agents"]
       },
       "app_data_names": ["cursor"]
+    },
+    "dot": {
+      "kind": "relay",
+      "enabled": true,
+      "vendor": "openai",
+      "default_model": "astra",
+      "watch_max_active": 8
     }
+  },
+  "relay": {
+    "port": 18765,
+    "bind": "0.0.0.0",
+    "url": null,
+    "bundle": null,
+    "remote_dir": "foreman-relay",
+    "lease_seconds": 300,
+    "watch_grace_seconds": 90,
+    "rate_per_minute": 1200
   },
   "apis": {
     "openai-api": {

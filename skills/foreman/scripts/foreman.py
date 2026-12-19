@@ -31,6 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fm import accounts, activity, apis, catalog, operations, parallel, readable, roles, routing, status, store, supervise, workspace  # noqa: E402
+from fm import relay_cli, relay_client  # noqa: E402
 from fm import request as req_mod  # noqa: E402
 from fm import run as runner  # noqa: E402
 from fm.providers import ACCOUNT_RE, MAIN, all_providers  # noqa: E402
@@ -57,6 +58,8 @@ def provider_or_die(providers, name):
 
 def cmd_run(args):
     config, providers = setup()
+    if args.name and any(p.kind == "relay" and args.name in (p.name, *p.aliases) for p in providers.values()):
+        die(f"--name {args.name}: `foreman watch {args.name}` is that platform's watcher; pick another name")
     prompt = runner.read_prompt(args.prompt, args.prompt_file)
     if not prompt:
         die("no task given (pass text, pipe stdin, or use --prompt-file)")
@@ -159,6 +162,9 @@ def cmd_run(args):
                              allow_rules=[], consult=consult_chain(args.consult) if args.consult else None,
                              timeout=args.timeout or (config.get("tier_timeout_seconds", {}).get(tier) if tier else
                                                       int(config.get("default_timeout_seconds", 1800))))
+    job.background = args.background
+    if job.background and not (spec and providers[spec["provider"]].kind == "relay"):
+        die("--async is for relay platforms (e.g. foreman run --use dot --async ...)")
     if not Path(job.cd).is_dir():
         die(f"--cd {job.cd} is not a directory")
     job.fixed_context, job.role_input = fixed, args.role_input
@@ -300,6 +306,9 @@ def cmd_send(args):
                              read_only=bool(rec.get("read_only")) and not args.mode,
                              consult=consult_chain(args.consult) if args.consult else rec.get("consult"))
     job.add_dir = rec.get("add_dir")
+    job.background = args.background
+    if job.background and p.kind != "relay":
+        die("--async is for relay platforms")
     job.fixed_context, job.role_input = fixed, rec.get("role_input", False)
     job.allow_host_account = rec.get("allow_host_account", job.role_input)
     job.run_name = args.name
@@ -385,6 +394,20 @@ def cmd_show(args):
 
 def cmd_watch(args):
     import time
+    platform = all_providers(store.load_config()).get(args.name)
+    if platform is not None and platform.kind == "relay":
+        # `foreman watch dot`: this side is a receiver of the relay platform; resident.
+        # (`run --name` refuses a relay platform's name, so no conversation is shadowed here.)
+        if not platform.enabled:
+            die(f"{platform.name} is turned off; turn it on with `foreman config platforms.{platform.name}.enabled true`")
+        try:
+            sys.exit(platform.watch(args.account, args.models, args.timeout))
+        except (RuntimeError, ValueError) as e:
+            die(str(e))
+        except KeyboardInterrupt:
+            sys.exit(130)
+    if args.account is not None or args.models is not None or args.timeout is not None:
+        die("watch --account, --models and --timeout are for a relay platform's receiver (foreman watch dot)")
     rec = runner.load_sessions().get(args.name)
     if rec and (args.dialogue or args.json or args.after is not None or not rec.get("provider")):
         activity.stream(args.name, rec.get("root") or args.name, after=args.after or 0,
@@ -478,6 +501,8 @@ def account_state(config, state, p, name, rec, snapshot, host):
         bal = apis.balance(state, p.name, name)
         info["balance"] = {"stated": bal[0], "spent": bal[1], "left": bal[2]} if bal else None
         info["spent_total"] = (state.get("api_spent_total") or {}).get(cand.key)
+    elif p.kind == "relay":
+        info["signed_in"] = p.online(name)            # a receiver serves the account right now
     else:
         info["signed_in"] = cached["login"].get("value")
     info["cooldowns"] = [{"scope": sc, "until": v["until"], "reason": v["reason"], "check_due": due}
@@ -617,7 +642,10 @@ def cmd_status(args):
         if a.get("installed") is False or a.get("off"):
             continue
         flag = "UNKNOWN" if a["ready"] is None else ("READY" if a["ready"] else f"NO: {a['why_not']}")
-        login = {True:"signed in", False:"NOT signed in", None:"login unknown"}[a["signed_in"]]
+        if providers[a["provider"]].kind == "relay":
+            login = "online" if a["signed_in"] else "offline"
+        else:
+            login = {True:"signed in", False:"NOT signed in", None:"login unknown"}[a["signed_in"]]
         if a["why_not"] in ("not signed in", "login unknown"):
             flag = ""
         if "login" in a["stale"]:
@@ -673,7 +701,9 @@ def cmd_status(args):
 def cmd_models(args):
     config, providers = setup()
     from fm import models as M
-    selected = [p for p in providers.values() if not args.provider or p.name == args.provider]
+    # A live registry (a relay platform) is listed only when named: `foreman models dot`.
+    selected = [p for p in providers.values() if p.name == args.provider or
+                (not args.provider and not getattr(p, "live_catalog", False))]
     def listing(p):
         try:
             ids = catalog.catalog(config, p, args.account, fresh=args.refresh)
@@ -1253,10 +1283,32 @@ def cmd_migrate(args):
 
 # ---------------------------------------------------------------- main
 
+WATCH_RELAY_HELP = """\
+foreman watch PLATFORM [--account NAME[,NAME...]] [--models ID,ID,...]   (receiving side, e.g. Dot)
+  (`foreman relay connect CREDENTIAL PLATFORM ACCOUNT` saves the credential and runs the same.)
+  Start ONE receiver in the background and keep it running; it serves every task of its accounts.
+  It speaks JSON lines:
+    stdout {"type":"ready",...,"rules":[...]}  online; "rules" is this contract
+    stdout {"type":"task","task_id","conversation_id","model","effort","task","previous_agent_id",...}
+    stdout {"type":"cancel","task_id","conversation_id"}  the sender withdrew it: stop, push nothing more
+    stdin  {"task_id","conversation_id","seq":N,"output":"..."}     an output chunk (seq 1, 2, 3... per task)
+    stdin  {"task_id","conversation_id","answer":"...","agent_id"}   finished (or "done":true without text)
+    stdin  {"task_id","conversation_id","error":"..."}               could not run it
+    stdout {"type":"ack",...} / {"type":"error",...}
+  Double async: dispatch each task line to a subagent at once and keep reading; push its output
+  as it is produced, then exactly one answer/done or error; many conversations run at once.
+  From any shell: foreman relay output|done|fail TASK_ID --conversation-id ID [--seq N] < text
+  Details and a launcher example: docs/relay.md
+
+Rules (also in the ready line):
+""" + "".join(f"  - {rule}\n" for rule in relay_client.RULES)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="foreman", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     operations.register(sub)
+    relay_cli.register(sub)
 
     r = sub.add_parser("run", help="run a task (by tier, or on what --use / -a names)")
     r.add_argument("prompt", nargs="*", help="Task or follow-up text. Use -f for a file.")
@@ -1276,6 +1328,7 @@ def main():
     r.add_argument("--schema", help="Path to a JSON Schema for the response.")
     r.add_argument("--timeout", type=int, default=0, help="Time limit in seconds. Zero selects the configured tier or default timeout.")
     r.add_argument("--quiet", action="store_true", help="Suppress live progress while keeping the final report.")
+    r.add_argument("--async", dest="background", action="store_true", help="relay platforms: submit the turn and print its task and conversation IDs at once (follow with foreman relay tail TASK_ID).")
     r.add_argument("--name", help="Set the conversation name for send, show and watch.")
     r.add_argument("--understanding", help="publish the host's understanding and next action before dispatch")
     r.add_argument("--exclude", help="comma list of providers / provider/account / models to skip")
@@ -1309,6 +1362,7 @@ def main():
     sd.add_argument("--mode", choices=["read", "write", "full"], help="Execution permissions: read for inspection, write for workspace edits, full for broader provider access.")
     sd.add_argument("--timeout", type=int, default=1800, help="Time limit in seconds.")
     sd.add_argument("--quiet", action="store_true", help="Suppress live progress while keeping the final report.")
+    sd.add_argument("--async", dest="background", action="store_true", help="relay platforms: submit the turn and print its task and conversation IDs at once (follow with foreman relay tail TASK_ID).")
     readable.arguments(sd)
     sd.add_argument("--supervise", action=argparse.BooleanOptionalAction, default=None, help="Enable or disable supervision for this conversation.")
     sd.add_argument("--approve", help="approval chain for this turn (default: the conversation's)")
@@ -1339,13 +1393,18 @@ def main():
     sh.add_argument("name", help="Conversation name from foreman sessions.")
     sh.add_argument("--dialogue", action="store_true", help="show the public conversation including child tasks")
     sh.set_defaults(fn=cmd_show)
-    w = sub.add_parser("watch", help="live progress of a run")
+    w = sub.add_parser("watch", help="live progress of a run; `watch PLATFORM` of a relay platform: its resident receiver",
+                       formatter_class=argparse.RawDescriptionHelpFormatter, epilog=WATCH_RELAY_HELP)
     w.add_argument("name", help="Conversation name from foreman sessions.")
     w.add_argument("-f", "--follow", action="store_true", help="Keep printing new progress until the run finishes.")
     w.add_argument("-n", "--lines", type=int, default=20, help="Number of recent lines or events to display (default 20).")
     w.add_argument("--dialogue", action="store_true", help="follow full public messages of this task and its children")
     w.add_argument("--json", action="store_true", help="stream public events with parent, member and cursor")
     w.add_argument("--after", type=int, help="resume after a byte cursor from --json")
+    w.add_argument("--account", help="relay receiver: accounts served, comma-separated (default: the default account).")
+    w.add_argument("--models", help="relay receiver: comma-separated exact model IDs it can launch "
+                                    "(remembered by the relay; required on an account's first watch).")
+    w.add_argument("--timeout", type=float, help="relay receiver: stop after this many seconds (default: run until stopped).")
     w.set_defaults(fn=cmd_watch)
     ss = sub.add_parser("sessions", help="recent conversations")
     ss.add_argument("--limit", type=int, default=20, help="Maximum recent conversations to show (default 20).")
