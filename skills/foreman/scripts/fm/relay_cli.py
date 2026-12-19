@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.parse
 
 from . import relay_client as R
 from . import relay_server as S
@@ -69,7 +70,8 @@ def _ssh(target_args, command, data=None, timeout=300):
     p = subprocess.run(["ssh", "-o", "BatchMode=yes", *target_args, command], input=data, capture_output=True,
                        timeout=timeout)
     if p.returncode != 0:
-        raise R.RelayError(f"ssh {' '.join(target_args)}: {p.stderr.decode(errors='replace').strip() or p.returncode}")
+        said = (p.stderr or p.stdout).decode(errors="replace").strip()
+        raise R.RelayError(f"ssh {' '.join(target_args)}: {said[-2000:] or f'exit {p.returncode}'}")
     return p.stdout.decode()
 
 
@@ -116,8 +118,12 @@ rm -rf foreman && mv foreman.new/foreman foreman && rmdir foreman.new
 if python3 -c 'import cryptography.hazmat.primitives.asymmetric.x25519' 2>/dev/null; then
   PY=$(command -v python3)
 else
-  [ -x venv/bin/python ] || python3 -m venv venv
-  venv/bin/python -c 'import cryptography' 2>/dev/null || venv/bin/python -m pip install -q cryptography
+  if ! venv/bin/python -m pip --version >/dev/null 2>&1; then
+    rm -rf venv
+    python3 -m venv venv >&2 || { rm -rf venv; echo "python3 here cannot create a venv with pip; install cryptography" \
+      "for python3 (e.g. apt install python3-cryptography) or python3-venv, then deploy again" >&2; exit 3; }
+  fi
+  venv/bin/python -c 'import cryptography' 2>/dev/null || venv/bin/python -m pip install -q cryptography >&2
   PY="$DIR/venv/bin/python"
 fi
 mkdir -p home && chmod 700 home
@@ -153,14 +159,56 @@ echo "DIR=$DIR"
 """
 
 
-def deploy(target, port=None, name=None):
+def parse_public_url(text):
+    """http://HOST[:PORT][/] -> (normalized URL, port). The relay speaks plain HTTP at the root."""
+    parts = urllib.parse.urlsplit((text or "").strip())
+    if parts.scheme.lower() != "http" or not parts.hostname or parts.path not in ("", "/") or parts.query \
+            or parts.fragment or parts.username or parts.password:
+        raise R.RelayError(f"'{text}' is not a relay URL like http://relay.example.com:8080")
+    try:
+        port = parts.port or 80
+    except ValueError:
+        raise R.RelayError(f"'{text}' has an invalid port") from None
+    return http_url(parts.hostname.lower(), port), port
+
+
+def http_url(host, port):
+    """The canonical relay URL: IPv6 in brackets, no :80."""
+    host = f"[{host}]" if ":" in host else host
+    return f"http://{host}" if port == 80 else f"http://{host}:{port}"
+
+
+def remote_settings(target_args, remote_dir):
+    """The deployed relay's relay.url and relay.port, or {} before the first deploy."""
+    run = f"d={shlex.quote(remote_dir)}; case $d in /*) ;; *) d=$HOME/$d ;; esac; "
+    out = _ssh(target_args, run + '[ -x "$d/run" ] || exit 0; for k in url port; do "$d/run" config relay.$k | tail -n 1; done')
+    lines = [line for line in out.splitlines() if line.strip()]
+    if len(lines) != 2:
+        return {}
+    url, port = (json.loads(line) for line in lines)
+    return {"url": url, "port": port}
+
+
+def deploy(target, port=None, name=None, url=None):
+    """Install or update the relay. URL and port: --url/--port, else what the host already serves,
+    else the ssh address and relay.port (first deploy)."""
     s = R.settings()
-    port = port or s["port"]
     target_args, host = parse_target(target)
     name = name or (target if R.NAME_RE.fullmatch(target) else host)
-    address = public_host(target_args)
-    url = f"http://[{address}]:{port}" if ":" in address else f"http://{address}:{port}"
     remote_dir = s.get("remote_dir") or "foreman-relay"
+    if url:
+        url, url_port = parse_public_url(url)
+        port = port or url_port
+    else:
+        current = remote_settings(target_args, remote_dir)
+        if current.get("url"):
+            url, url_port = parse_public_url(current["url"])
+            if port and port != url_port:
+                url = http_url(urllib.parse.urlsplit(url).hostname, port)
+            port = port or current.get("port") or url_port
+        else:
+            port = port or s["port"]
+            url = http_url(public_host(target_args), port)
     data = bundle()
     print(f"deploying to {target} ({url}) ...", file=sys.stderr, flush=True)
     _ssh(target_args, f"umask 077 && d={shlex.quote(remote_dir)} && case $d in /*) ;; *) d=$HOME/$d ;; esac && "
@@ -313,9 +361,12 @@ def register(sub):
 
     d = actions.add_parser("deploy", help="install or update the relay on an ssh host and print the credential")
     d.add_argument("host", help="ssh alias, user@host, host:port or user@host:port")
-    d.add_argument("--port", type=int, help="relay port (default relay.port, 18765)")
+    d.add_argument("--url", help="public URL clients use, e.g. http://relay.example.com:8080 "
+                                 "(default: what the host already serves, else its ssh address)")
+    d.add_argument("--port", type=int, help="port the relay listens on (default: the --url port, what the host "
+                                            "already serves, else relay.port)")
     d.add_argument("--name", help="name to save the relay under here (default: the host)")
-    d.set_defaults(fn=lambda a: _run(lambda: deploy(a.host, a.port, a.name)))
+    d.set_defaults(fn=lambda a: _run(lambda: deploy(a.host, a.port, a.name, a.url)))
 
     c = actions.add_parser("credential", help="print the relay's credential (on the relay host, or --host over ssh)")
     c.add_argument("--host", help="ssh host of the relay (also saves the credential here)")

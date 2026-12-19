@@ -365,3 +365,20 @@ class DoubleAsync(RelayBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeployUrl(unittest.TestCase):
+    def test_public_url_is_normalized_once(self):
+        from fm import relay_cli
+        self.assertEqual(relay_cli.parse_public_url(" HTTP://Relay.Example.com:8080/ "),
+                         ("http://relay.example.com:8080", 8080))
+        self.assertEqual(relay_cli.parse_public_url("http://relay.example.com"), ("http://relay.example.com", 80))
+        self.assertEqual(relay_cli.parse_public_url("http://relay.example.com:80"), ("http://relay.example.com", 80))
+        self.assertEqual(relay_cli.parse_public_url("http://[2001:db8::1]:8080"), ("http://[2001:db8::1]:8080", 8080))
+
+    def test_public_url_refuses_what_the_relay_cannot_serve(self):
+        from fm import relay_cli
+        for bad in ("https://relay.example.com", "relay.example.com:8080", "http://relay.example.com/x",
+                    "http://u:p@relay.example.com", "http://relay.example.com:99999", "http://:8080"):
+            with self.assertRaises(R.RelayError, msg=bad):
+                relay_cli.parse_public_url(bad)

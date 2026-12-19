@@ -9,6 +9,7 @@ relay, its senders and its receivers belong to one owner, who shares one credent
 | What | Command | Or tell an agent with the Foreman skill |
 | --- | --- | --- |
 | Install the relay on a server | `foreman relay deploy p2` (ssh alias, `user@host`, `host:port`, `user@host:port`) | 帮我把中继安装到 p2 / install the relay on root@1.2.3.4:22 |
+| Bind a DNS name / port | `foreman relay deploy p2 --url http://relay.example.com:8080` | 中继绑定 relay.example.com:8080 |
 | Connect a sender | `foreman relay connect CREDENTIAL` | 以发送端接入 CREDENTIAL |
 | Connect a receiver and keep receiving | `foreman relay connect CREDENTIAL dot work` | 订阅 CREDENTIAL 作为 dot 账号 work |
 
@@ -26,7 +27,13 @@ keys change only then — redeploying, updating or restarting keeps them.
 
 ## Deploying
 
-`foreman relay deploy HOST [--port 18765] [--name NAME]` over ssh:
+`foreman relay deploy HOST [--url http://NAME:PORT] [--port PORT] [--name NAME]` over ssh:
+
+- `--url` is the address clients use and the credential carries, e.g. a DNS name bound to the host
+  (`--url http://relay.example.com:8080`); the relay listens on its port unless `--port` says
+  otherwise. Without `--url` the credential carries the ssh address and `relay.port` (18765).
+  A later deploy without `--url`/`--port` keeps the URL and port the host already serves;
+  a new URL changes the credential string but not the keys;
 
 - copies Foreman to `~/foreman-relay/foreman` on the host (`relay.remote_dir`), with its state in
   `~/foreman-relay/home` (keys, task store; owner-only, never overwritten by a redeploy);
