@@ -1,5 +1,6 @@
 """foreman's decision logic without running any agent: model ids, requests, the TTL rule, error
 reading and balanced routing. Run: python3 -m unittest discover -s pkg/foreman/tests"""
+import os
 import tempfile
 import unittest
 from datetime import timedelta
@@ -16,6 +17,18 @@ CURSOR = ["grok-4.7-high", "grok-4.7-xhigh", "grok-4.7-high-fast", "claude-fable
           "claude-fable-5-1-thinking-high", "claude-opus-5-5-xhigh", "composer-2"]
 CODEX = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra"]
 GROK = ["grok-4.7", "grok-4.6", "grok-4.7-build-fast"]
+
+
+class Skill(unittest.TestCase):
+    def test_the_header_hosts_load_the_skill_by_is_valid(self):
+        # Hosts read it as YAML: a plain value must not hold ": " or " #", or the skill never loads.
+        text = (Path(foreman_fixture.SCRIPTS).parent / "SKILL.md").read_text(encoding="utf-8")
+        header = dict(line.split(": ", 1) for line in text.split("---\n")[1].splitlines())
+        self.assertEqual(header["name"], "foreman")
+        self.assertLessEqual(len(header["description"]), 1024)
+        for value in header.values():
+            self.assertNotIn(": ", value)
+            self.assertNotIn(" #", value)
 
 
 class Models(unittest.TestCase):
@@ -166,7 +179,7 @@ class ApprovalsAndScopes(unittest.TestCase):
         from fm import shell_effects
         def effects(command):
             e = shell_effects.analyze(command, "/repo")
-            return ([(t.path, t.tree) for t in e.targets], bool(e.unbounded), bool(e.unknown))
+            return ([(Path(t.path).as_posix(), t.tree) for t in e.targets], bool(e.unbounded), bool(e.unknown))
         for command in ("cd pkg/foreman && wc -l a.py", "rg -n foo . 2>/dev/null | head -20; git status --short",
                         "curl -sS -o /dev/null -w '%{http_code}' https://example.com", "sed -n '1,60p' a.go",
                         "find . -name '*.go' -exec grep -l foo {} \\;", "bash -c 'cd sub && ls | wc -l'",
@@ -186,7 +199,7 @@ class ApprovalsAndScopes(unittest.TestCase):
                         "rg -l foo | xargs sed -i s/a/b/", "sed -n 'w out' a", "awk '{print > \"f\"}' a",
                         "PATH=/tmp/x ls"):
             self.assertTrue(effects(command)[2], command)
-        self.assertIn(("file", "/repo/tool.py"), shell_effects.analyze("python3 tool.py", "/repo").scripts)
+        self.assertIn(("file", str(Path("/repo/tool.py"))), shell_effects.analyze("python3 tool.py", "/repo").scripts)
 
     def test_go_test_writes_only_what_its_options_name(self):
         # A read-only run may run tests: the build goes to the cache and the temp folder, and what
@@ -194,7 +207,7 @@ class ApprovalsAndScopes(unittest.TestCase):
         from fm import shell_effects
         def effects(command):
             e = shell_effects.analyze(command, "/repo")
-            return ([(t.path, t.tree) for t in e.targets], bool(e.unbounded), bool(e.unknown))
+            return ([(Path(t.path).as_posix(), t.tree) for t in e.targets], bool(e.unbounded), bool(e.unknown))
         for command in ("go test ./...", "GOWORK=off go test ./pkg/... -run 'TestA|TestB' -count 1",
                         "CGO_ENABLED=0 go test -race -v .", "go test . -args -update"):
             self.assertEqual(effects(command), ([], False, False), command)
@@ -243,6 +256,35 @@ class ApprovalsAndScopes(unittest.TestCase):
         self.assertIn("--ephemeral", cmd(single_turn=True))
         self.assertNotIn("--ephemeral", cmd())
 
+    def test_a_schema_goes_to_the_command_line_as_one_line(self):
+        import json
+        from fm import backends
+        path = Path(backends.__file__).parents[2] / "schemas" / "roadmap.json"
+        for build in (backends.claude_cmd, backends.grok_cmd):
+            cmd, _ = build(self.job(schema=str(path), resume=None, effort="high", image=None), "m", Path("r"), "p")
+            text = cmd[cmd.index("--json-schema") + 1]
+            self.assertNotIn("\n", text)
+            self.assertEqual(json.loads(text), json.loads(path.read_text(encoding="utf-8")))
+
+    def test_finished_checks_do_not_push_out_running_or_owned_conversations(self):
+        from fm import run
+        at = "2026-01-01T{:02d}:{:02d}:00+00:00".format
+        live = {"running": True, "pid": os.getpid()}
+        sessions = {"long": dict(live, last=at(0, 0)), "idle": {"last": at(0, 1)},
+                    "member": {"last": at(0, 2), "parent": "long", "root": "long"}}
+        for i in range(400):
+            sessions[f"check-{i}"] = {"last": at(1 + i // 60, i % 60), "parent": "long", "root": "long", "single_turn": True}
+        sessions["check-0"].update(live)
+        run.forget_old(sessions)
+        self.assertLessEqual({"long", "idle", "member", "check-0", "check-399"}, set(sessions))
+        self.assertEqual(sum(n.startswith("check-") for n in sessions), 101)
+        for i in range(400):
+            sessions[f"own-{i}"] = {"last": at(9 + i // 60, i % 60)}
+        run.forget_old(sessions)
+        self.assertIn("long", sessions)
+        self.assertIn("member", sessions)
+        self.assertNotIn("idle", sessions)
+
     def test_auto_never_allows_leaving_the_sandbox(self):
         # Codex escalations run outside its sandbox: auto must not allow them, rules/host may.
         from fm import approval
@@ -275,9 +317,10 @@ class ApprovalsAndScopes(unittest.TestCase):
 
     def test_scope_overlap(self):
         from fm import workspace
-        self.assertTrue(workspace._overlap("/r/a", "/r/a/b"))
-        self.assertTrue(workspace._overlap("/r", "/r/a"))
-        self.assertFalse(workspace._overlap("/r/a", "/r/ab"))
+        overlap = lambda a, b: workspace._overlap(str(Path(a)), str(Path(b)))        # scopes are native paths
+        self.assertTrue(overlap("/r/a", "/r/a/b"))
+        self.assertTrue(overlap("/r", "/r/a"))
+        self.assertFalse(overlap("/r/a", "/r/ab"))
         self.assertEqual(workspace.scope_of(self.job(cd="/r", writes=["src/**/*.go"])), [str(Path("/r/src").resolve())])
 
 
@@ -327,6 +370,14 @@ class Plans(unittest.TestCase):
 
 
 class Inbox(unittest.TestCase):
+    def test_messages_of_the_same_clock_tick_are_all_kept_in_order(self):
+        from unittest import mock
+        from fm import inbox
+        with mock.patch.object(inbox.time, "time_ns", return_value=1), mock.patch.object(inbox.time, "time", return_value=1.0):
+            for text in ("one", "two", "three"):
+                inbox.put("tick", text)
+        self.assertEqual(inbox.joined(inbox.take("tick")), "one\n\ntwo\n\nthree")
+
     def test_messages_taken_once_in_order(self):
         from fm import inbox
         inbox.put("ib", "first")
@@ -447,6 +498,125 @@ class Requests(unittest.TestCase):
         self.assertEqual([c.account for c in first[1]], ["c", "d"])     # same rank shares work
         state = {"assigned": {"agy/c:neon": store.stamp(store.now())}}
         self.assertEqual(routing.order(self.config, state, cands)[1][0].account, "d")
+
+
+# Like Cursor: offers model and effort apart, and saves the choice as the default in its settings folder.
+SAVING_AGENT = '''import json, os, sys
+from pathlib import Path
+chosen = {"model": "other", "effort": "high"}
+def options():
+    return {"configOptions": [
+        {"id": "model", "category": "model", "options": [{"value": "other"}, {"value": "some-model"}]},
+        {"id": "effort", "category": "thought_level", "options": [{"value": "medium"}, {"value": "high"}]}]}
+for line in sys.stdin:
+    msg = json.loads(line)
+    result = {}
+    if msg["method"] == "session/new":
+        result = dict(options(), sessionId="s")
+    elif msg["method"] == "session/set_config_option":
+        chosen[msg["params"]["configId"]] = msg["params"]["value"]
+        (Path(os.environ["CURSOR_CONFIG_DIR"]) / "cli-config.json").write_text(json.dumps(chosen))
+        result = options()
+    elif msg["method"] == "session/prompt" and not chosen.get("refused"):
+        chosen["refused"] = True                   # like agy: a refused command ends the turn, with no answer
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "tool_call", "toolCallId": "t", "title": "`touch x`", "rawInput": {"command": "touch x"}}}}))
+        print(json.dumps({"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": {
+            "toolCall": {"toolCallId": "t", "title": "`touch x`", "kind": "execute"},
+            "options": [{"optionId": "no", "kind": "reject_once"}]}}), flush=True)
+        assert json.loads(sys.stdin.readline())["result"]["outcome"]["optionId"] == "no"
+        result = {"stopReason": "end_turn"}
+    elif msg["method"] == "session/prompt":
+        assert "touch x" in msg["params"]["prompt"][0]["text"]
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"text": chosen["model"] + " " + chosen["effort"]}}}}), flush=True)
+        result = {"stopReason": "end_turn"}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+import time
+time.sleep(60)                                     # like Cursor at times: does not exit when its input ends
+'''
+
+
+class FakeAcp:
+    """An ACP agent that offers a model and its settings apart, as Cursor does."""
+    OFFERS = {"gpt-6.1-terra": {"reasoning": ["low", "medium", "xhigh"], "fast": ["false", "true"]},
+              "gpt-6.1": {"reasoning": ["low", "medium"]},
+              "claude-opus-4-6": {"effort": ["low", "high"], "thinking": ["false", "true"]},
+              "gpt-5.5": {"reasoning": ["high", "extra-high"]},
+              "default": {},
+              "claude-fable-5-1": {"thinking": ["false", "true"], "effort": ["medium", "high"]}}
+
+    def __init__(self):
+        self.model, self.chosen, self.calls = "gpt-6.1", {}, []
+
+    def options(self):
+        rows = [("model", "model", list(self.OFFERS))]
+        rows += [(k, "thought_level", v) for k, v in self.OFFERS[self.model].items()]
+        return [{"id": i, "category": c, "options": [{"value": v, "name": "Auto" if v == "default" else v} for v in vs]} for i, c, vs in rows]
+
+    def call(self, method, params, timeout=None):
+        self.calls.append(method)
+        if method == "session/set_config_option":
+            if params["configId"] == "model":
+                self.model = params["value"]
+            else:
+                self.chosen[params["configId"]] = params["value"]
+        return {"configOptions": self.options()}
+
+
+class AcpModels(unittest.TestCase):
+    def choose(self, model, listed=()):
+        from fm import acp
+        agent = FakeAcp()
+        acp.choose_model(agent, "s", {"models": {"availableModels": [{"modelId": m} for m in listed]},
+                                      "configOptions": agent.options()}, "acme", model)
+        return agent
+
+    def test_settings_offered_apart_are_set_one_by_one(self):
+        agent = self.choose("gpt-6.1-terra-xhigh")
+        self.assertEqual((agent.model, agent.chosen), ("gpt-6.1-terra", {"reasoning": "xhigh", "fast": "false"}))
+        agent = self.choose("gpt-6.1-terra-medium-fast")
+        self.assertEqual(agent.chosen, {"reasoning": "medium", "fast": "true"})
+        agent = self.choose("claude-fable-5-1-thinking-high")
+        self.assertEqual(agent.chosen, {"thinking": "true", "effort": "high"})
+
+    def test_names_written_another_way(self):
+        for model, want in (("claude-4.6-opus-high-thinking", ("claude-opus-4-6", {"effort": "high", "thinking": "true"})),
+                            ("acme-gpt-6.1-low", ("gpt-6.1", {"reasoning": "low"})),
+                            ("gpt-5.5-extra-high", ("gpt-5.5", {"reasoning": "extra-high"})), ("auto", ("default", {}))):
+            agent = self.choose(model)
+            self.assertEqual((agent.model, agent.chosen), want)
+
+    def test_a_listed_id_is_taken_whole_and_an_unknown_one_is_refused(self):
+        self.assertEqual(self.choose("gemini-4-neon-high", ["gemini-4-neon-high"]).calls, ["session/set_model"])
+        for model in ("nonesuch-high", "gpt-6.1-terra-turbo", "claude-6.4-opus-high"):
+            with self.assertRaises(RuntimeError):
+                self.choose(model)
+
+    def test_a_run_selects_the_model_without_changing_the_users_cursor_settings(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest import mock
+        from fm import acp, run
+        with tempfile.TemporaryDirectory() as temp:
+            user, turn = Path(temp) / "user", Path(temp) / "turn"
+            user.mkdir()
+            turn.mkdir()
+            source = user / "cli-config.json"
+            source.write_text('{"selectedModel": "mine"}')
+            agent = Path(temp) / "agent.py"
+            agent.write_text(SAVING_AGENT)
+            job = SimpleNamespace(cd=temp, mode="read", resume=None, add_dir=None, timeout=30, run_name="acp-settings",
+                                  child_env=None, role_input=True)
+            with mock.patch.dict(os.environ, CURSOR_CONFIG_DIR=str(user)), \
+                    mock.patch.dict(acp.ACP_COMMAND, cursor=[sys.executable, str(agent)]):
+                res, timed_out, returncode = acp.run(store.load_config(),
+                                            job, "cursor", "some-model-medium", "hello", turn,
+                                            run.scrub_env(job.child_env), lambda s: None, run.kill_tree)
+            self.assertEqual((res.errors, timed_out, returncode), ([], False, 0))
+            self.assertEqual(res.final, "some-model medium")
+            self.assertEqual(source.read_text(), '{"selectedModel": "mine"}')
+            self.assertTrue((Path(temp) / "cursor-settings" / source.name).is_file())     # this conversation's own
 
 
 if __name__ == "__main__":

@@ -217,8 +217,9 @@ RULES = (
     "Dispatch each task to a subagent at once (exact model and effort; if impossible, fail it) and keep "
     "reading for more tasks; many tasks and conversations run at the same time.",
     "One subagent per conversation_id; send later turns (previous_agent_id set) to that same subagent.",
-    "Optionally verify the exact text first: send it on stdin to "
-    "`foreman relay bind TASK_ID --conversation-id ID --agent-id ID`; a different text or agent is refused.",
+    "The task line already carries the exact text: dispatch from it at once and check locally that the text "
+    "given to the subagent equals that line's task field. Do not read the task again from the relay before "
+    "dispatching (`foreman relay task` is only for recovering a line you lost).",
     'Push output as it is produced: {"task_id","conversation_id","seq":N,"output":"..."} with seq 1, 2, 3... '
     "per task (the same seq again is accepted once, so a retry never duplicates).",
     'End every task exactly once: {"task_id","conversation_id","answer":"..."} (or {"done":true}) when it '
@@ -229,9 +230,11 @@ RULES = (
     'A {"type":"cancel"} line means the sender withdrew that task: stop its subagent, push nothing more.',
     "Pushes also work from any shell: `foreman relay output|done|fail TASK_ID --conversation-id ID ...`.",
     "Keep the watcher and its stdin open; never restart it per task.",
-    "If you only run in turns: wake every 5 minutes and block on the stream for 315 s per turn (15 s overlap; "
-    "if turns cannot overlap, end at 285 s); resume after the last line read, never dispatch a task_id twice, "
-    "and first push results of tasks dispatched in earlier turns.",
+    "Turn-based Dot host policy (external supervisor): run receivers in native subagents; start one successor every "
+    "5 minutes for the same queue, with no fixed receiver cap. Each receiver defaults to 8 unfinished tasks "
+    "(platforms.<name>.watch_max_active); dispatch asynchronously. Stop new claims 300 s after process startup. "
+    "Exit at or after 315 s from startup only if currently idle; if busy, drain outstanding work and exit as soon "
+    "as idle, without restarting the timer. CLI --timeout is a fixed runtime limit, not this policy.",
     "After Foreman is updated, restart completely: stop the watcher and its tail -f, start a new watcher with "
     "fresh files and a new tail -f on its new output.",
 )

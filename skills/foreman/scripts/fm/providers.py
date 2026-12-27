@@ -33,9 +33,14 @@ AUTH_RE = re.compile(r"not logged in|not signed in|authentication required|unaut
                      r"|please (log|sign) ?in|api key not valid|invalid api key|permission_denied|401\b", re.I)
 
 
+def full_path(cmd, env=None):
+    """The command with its program's full path: Windows starts npm's `claude.cmd` only that way."""
+    return [shutil.which(cmd[0], path=(env or os.environ).get("PATH")) or cmd[0], *cmd[1:]]
+
+
 def run_quiet(cmd, timeout=60, env=None, stdin=subprocess.DEVNULL):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=parallel.timeout(timeout), env=env, stdin=stdin)
+        r = subprocess.run(full_path(cmd, env), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=parallel.timeout(timeout), env=env, stdin=stdin)
         return r.returncode, r.stdout, r.stderr
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", str(e)
@@ -185,7 +190,7 @@ def rpc_result(cmd, env, messages, want_id, timeout=30, after=None):
     import tempfile
     import threading
     try:
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        proc = subprocess.Popen(full_path(cmd, env), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, encoding="utf-8", env=env, cwd=tempfile.gettempdir())
     except OSError:
         return None
@@ -399,7 +404,7 @@ class Codex(Provider):
         files = sorted(sessions.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime) if sessions.is_dir() else []
         for f in reversed(files[-5:]):
             limits = None
-            for line in f.read_text(errors="replace").splitlines():
+            for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
                 if '"rate_limits"' in line:
                     try:
                         event = json.loads(line)
@@ -468,9 +473,10 @@ class Claude(Provider):
         import tempfile
         request = {"type":"control_request", "request_id":"quota", "request":{"subtype":"get_usage", "skip_behaviors":True}}
         try:
-            proc = subprocess.run(["claude", "-p", "--verbose", "--no-session-persistence", "--input-format", "stream-json",
-                                   "--output-format", "stream-json"], input=json.dumps(request) + "\n",
-                                  cwd=tempfile.gettempdir(), env=self.env(account), capture_output=True,
+            env = self.env(account)
+            proc = subprocess.run(full_path(["claude", "-p", "--verbose", "--no-session-persistence", "--input-format",
+                                             "stream-json", "--output-format", "stream-json"], env),
+                                  input=json.dumps(request) + "\n", cwd=tempfile.gettempdir(), env=env, capture_output=True,
                                   text=True, encoding="utf-8", errors="replace", timeout=parallel.timeout(20))
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -611,7 +617,7 @@ class Agy(Provider):
         files = sorted(logs.glob("cli-*.log"), key=lambda p: p.stat().st_mtime, reverse=True) if logs.is_dir() else []
         for f in files[:5]:
             found = re.findall(r"(?:authenticated successfully as|applyAuthResult: email=)\s*([^\s,]+@[^\s,]+)",
-                               f.read_text(errors="replace"))
+                               f.read_text(encoding="utf-8", errors="replace"))
             if found:
                 return found[-1]
         return None

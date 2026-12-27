@@ -18,7 +18,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
-from . import acp, activity, apis, approval, catalog, claude_host, codex_server, consult, errors, inbox, models, readable, roles, routing, status, store
+from . import acp, activity, apis, approval, catalog, claude_host, codex_server, consult, errors, inbox, models, readable, roles, routing, seatbelt, status, store
 from .backends import BACKENDS, ProgressLog, Result, one_line
 from .gitdiff import changed_paths, git_snapshot
 from .providers import AUTH_RE
@@ -50,10 +50,28 @@ def note_session(name, **fields):
         rec = s.setdefault(name, {"created": store.stamp(store.now()), "turns": 0})
         rec.update({k: v for k, v in fields.items() if v is not None})
         rec["last"] = store.stamp(store.now())
-        if len(s) > 300:                       # keep the registry small: most recent 300
-            for old in sorted(s, key=lambda n: s[n]["last"])[:-300]:
-                s.pop(old)
+        forget_old(s)
     store.update_json(store.SESSIONS_FILE, change)
+
+
+def forget_old(sessions, keep=300, keep_finished_checks=100):
+    """Keep the registry small: the most recent conversations, and fewer of the finished single-turn
+    checks other runs started (supervision, reviews), which nobody continues. They are counted
+    apart: a long run makes hundreds of them, and must not push out itself or its owner's other
+    conversations. What still runs, or belongs to a running discussion, always stays."""
+    if len(sessions) <= keep_finished_checks:
+        return
+    def active(rec):
+        return bool(rec) and (is_running(rec) or store.pid_alive(rec.get("activity_pid")))
+    checks, conversations = [], []
+    for name, rec in sessions.items():
+        (checks if rec.get("parent") and rec.get("single_turn") else conversations).append(name)
+    for names, count in ((checks, keep_finished_checks), (conversations, keep)):
+        for name in sorted(names, key=lambda n: sessions[n]["last"])[:-count]:
+            rec = sessions[name]
+            if active(rec) or (names is conversations and rec.get("parent") and active(sessions.get(rec.get("root")))):
+                continue
+            sessions.pop(name)
 
 
 def unique_name(prefix):
@@ -133,7 +151,7 @@ class LiveEcho:
             stopping = self.stop_event.wait(1)
             try:
                 if self.path.exists():
-                    with open(self.path, errors="replace") as f:
+                    with open(self.path, encoding="utf-8", errors="replace") as f:
                         f.seek(self.offset)
                         chunk = f.read()
                         self.offset = f.tell()
@@ -195,7 +213,7 @@ def _descendants(pid):
 
 def _quiet(cmd):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         return r.returncode, r.stdout, r.stderr
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", str(e)
@@ -270,6 +288,9 @@ def run_cli(config, job, cand, model, effort, name, prompt):
         elif approval.intercepts(config, job) and not (via_acp or via_host or via_codex):
             cand.notes.append(f"{p.backend} has no approval interface foreman can answer: it ran under its own "
                               f"sandbox for mode {job.mode}")
+        job.seatbelt = None                        # a fallback may have moved here from Codex
+        if p.backend == "codex":
+            seatbelt.prepare(config, job, run_dir)
         if via_acp:
             build, parse, cmd, stdin_text = None, None, list(acp.ACP_COMMAND[p.backend]), None
         elif via_codex:
@@ -321,7 +342,7 @@ def run_cli(config, job, cand, model, effort, name, prompt):
     with open(run_dir / "stdout.log", "w", encoding="utf-8") as out, open(run_dir / "stderr.log", "w", encoding="utf-8") as err:
         try:
             proc = subprocess.Popen(cmd, cwd=job.cd, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL,
-                                    stdout=out, stderr=err, text=True, env=scrub_env(job.child_env), **popen_extra)
+                                    stdout=out, stderr=err, text=True, encoding="utf-8", errors="replace", env=scrub_env(job.child_env), **popen_extra)
         except OSError as e:                     # e.g. a prompt over the OS argument limit
             progress.stop()
             echo.__exit__()
@@ -427,7 +448,7 @@ def run_oneshot(config, job, cand, model, effort, name, prompt):
     p = cand.provider
     for f in job.files or []:
         path = Path(f).expanduser()
-        prompt += f"\n\n--- file: {path} ---\n{path.read_text(errors='replace')}"
+        prompt += f"\n\n--- file: {path} ---\n{path.read_text(encoding='utf-8', errors='replace')}"
     history = load_sessions().get(name, {}).get("history", []) if job.resume else []
     earlier = []
     for item in history:
@@ -641,7 +662,7 @@ def record_usage(config, out, name):
             "conversation": name, "tokens": tk, "usd": round(cost, 6) if cost else None,
             "billed": out.cand.provider.kind == "api"}
     USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(USAGE_FILE, "a") as f:
+    with open(USAGE_FILE, "a", encoding="utf-8") as f:
         store.lock_file(f)
         f.write(json.dumps(line, ensure_ascii=False) + "\n")
     if out.kind == "ok" and getattr(out.cand.provider, "free_probe", False):

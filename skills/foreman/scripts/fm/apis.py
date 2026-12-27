@@ -86,7 +86,7 @@ def call(api, account, payload, timeout=None):
         raise RuntimeError(f"SDK venv missing: python3 -m venv {store.DATA_DIR / 'venv'} && "
                            f"{store.DATA_DIR / 'venv/bin/pip'} install anthropic openai")
     payload = dict(payload, provider=api.api_kind, api_key=key, base_url=api.base_url(account))
-    r = subprocess.run([python, str(HELPER)], input=json.dumps(payload), capture_output=True, text=True,
+    r = subprocess.run([python, str(HELPER)], input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8", errors="replace",
                        timeout=timeout, env={k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")})
     try:
         return json.loads(r.stdout.strip().splitlines()[-1])

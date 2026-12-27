@@ -33,7 +33,7 @@ def _alive(pid):
 
 def _git(cwd, *args):
     try:
-        r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=60)
+        r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         return r.returncode, r.stdout.strip(), r.stderr.strip()
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", str(e)
@@ -115,7 +115,7 @@ def isolate(job, name, how):
         for args in (["init", "-q"], ["add", "-A", "-f"],
                      ["-c", "user.name=foreman", "-c", "user.email=foreman@localhost", "commit", "-q",
                       "--allow-empty", "-m", "baseline"]):
-            subprocess.run(git + args, capture_output=True, text=True, timeout=600)
+            subprocess.run(git + args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
     job.cd = str(dest)
     job.isolation = {"how": "copy", "path": str(dest), "from": str(src), "baseline": str(baseline)}
     return f"worked in a copy {dest} of {src}; its changes: foreman patch {name}"
@@ -131,8 +131,8 @@ def patch(rec):
         return _git(iso["path"], "diff", iso.get("base") or "HEAD")[1] + "\n"
     if iso.get("how") == "copy":
         git = ["git", f"--git-dir={iso['baseline']}", f"--work-tree={iso['path']}"]
-        subprocess.run(git + ["add", "-A", "-f"], capture_output=True, text=True, timeout=600)
-        r = subprocess.run(git + ["diff", "--cached", "HEAD"], capture_output=True, text=True, timeout=600)
+        subprocess.run(git + ["add", "-A", "-f"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+        r = subprocess.run(git + ["diff", "--cached", "HEAD"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
         return r.stdout
     return ""
 

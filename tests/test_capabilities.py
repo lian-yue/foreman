@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import foreman_fixture
 from foreman_fixture import SCRIPTS
 from fm import members, panel, readable, store, workflow
 
@@ -456,6 +457,37 @@ class Decisions(unittest.TestCase):
                 self.assertTrue(approval.decide(self.config, self.job, request, "fixture", lambda s: None)[0])
                 self.assertEqual(asked.call_count, calls)
 
+    def test_read_only_runs_and_reviewers_may_write_caches_but_no_project_file(self):
+        from fm import approval, roles, scratch
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            project = base / ".cache/agents/copy"            # a project copy kept in a cache folder
+            (project / "src").mkdir(parents=True)
+            self.job.cd, self.job.mode, self.job.writes = str(project), "read", None
+            self.config["scratch"]["review"] = False
+            for place, cache in (("src", False), (".cache/x", True), ("../other/src", False), ("../other/.cache", True)):
+                self.assertEqual(scratch.in_cache(self.config, (project / place).resolve(), project), cache, place)
+            def decide(kind="execute", command="", **kw):
+                return approval.decide(self.config, self.job, approval.Request(kind, "", command=command, **kw),
+                                       "fixture", lambda s: None)[0]
+            for role in (False, True):
+                self.job.role_input = role
+                for command in ("ls -la && git -C sub status --short", "git diff | head -5", "go test ./...",
+                                "mkdir -p .cache/x && echo a > .cache/x/b", "echo a > src/__pycache__/a.pyc",
+                                "echo a > ~/Library/Caches/tool/a", "rm -rf .cache/x",
+                                "echo a > ~/'Library/Application Support/App/Default/Cache/a'"):
+                    self.assertTrue(decide(command=command), command)
+                for command in ("echo x > src/a.go", "git commit -m x", "git push", "sudo ls",
+                                "ls; rm src/a", "cat $(touch src/a)", "rm -rf ~/Library/Caches", "echo a > .git/config"):
+                    self.assertFalse(decide(command=command), command)
+                self.assertTrue(decide("edit", paths=[str(project / ".cache/a")]))
+                self.assertFalse(decide("edit", paths=[str(project / "src/a.go")]))
+            with patch.object(roles, "may_consult", return_value=True), \
+                    patch.object(members, "seats", return_value=self.pool[:1]), \
+                    patch.object(roles, "ask", return_value='{"writes": false, "paths": [], "unbounded": false, "reason": "r"}'):
+                self.job.roles = roles.Conversations()
+                self.assertTrue(decide(command="npm test"))          # a reviewer's test run is judged, not refused
+
     def test_supervisor_forwards_real_correction_to_the_running_inbox(self):
         import threading, time
         from fm import inbox, roles, run, supervise
@@ -492,19 +524,17 @@ class LiveConversation(unittest.TestCase):
                 with self.subTest(platform=platform):
                     directory = root / platform
                     directory.mkdir()
-                    binary = directory / platform
-                    binary.write_text("#!" + sys.executable + "\n" + STREAM_PROVIDER)
-                    binary.chmod(0o755)
+                    foreman_fixture.program(directory, platform, STREAM_PROVIDER)
                     home = directory / "home"
                     (home / "cache").mkdir(parents=True)
                     (home / "cache/status.json").write_text(json.dumps({f"login|{platform}/main":
                         {"value":True, "checked":store.stamp(store.now()),"expires":"2099-01-01T00:00:00+00:00"}}))
-                    env = {"PATH":str(directory) + os.pathsep + os.defpath, "FOREMAN_HOME":str(home),
-                           "FOREMAN_HOST":"test", "PYTHONDONTWRITEBYTECODE":"1", "RELEASE":str(directory / "release")}
+                    env = foreman_fixture.environment(directory, FOREMAN_HOME=str(home), FOREMAN_HOST="test",
+                                                      PYTHONDONTWRITEBYTECODE="1", RELEASE=str(directory / "release"))
                     cli = [sys.executable, "-B", str(SCRIPTS / "foreman.py")]
                     proc = subprocess.Popen(cli + ["run", "--name","worker","-a", platform, "-m","example",
                         "--exact-model","--mode","read","--approve","rules,deny","--no-supervise","--quiet","Inspect the outline"],
-                        cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
                     try:
                         deadline = time.monotonic() + 10
                         while not (directory / "sent").exists() and proc.poll() is None and time.monotonic() < deadline:
@@ -513,7 +543,7 @@ class LiveConversation(unittest.TestCase):
                         observed = []
                         while proc.poll() is None and time.monotonic() < deadline:
                             result = subprocess.run(cli + ["watch","worker","--json","--after",str(cursor)],
-                                cwd=directory, env=env, capture_output=True, text=True, timeout=3)
+                                cwd=directory, env=env, capture_output=True, text=True, encoding="utf-8", timeout=3)
                             if result.returncode == 0:
                                 rows = [json.loads(line) for line in result.stdout.splitlines()]
                                 observed.extend(rows)
@@ -530,7 +560,7 @@ class LiveConversation(unittest.TestCase):
                         out, err = proc.communicate(timeout=12)
                     self.assertEqual(proc.returncode, 0, err + out)
                     remaining = subprocess.run(cli + ["watch","worker","--json","--after",str(cursor)],
-                                               cwd=directory, env=env, capture_output=True, text=True, check=True)
+                                               cwd=directory, env=env, capture_output=True, text=True, encoding="utf-8", check=True)
                     self.assertIn('"kind": "Answer"', remaining.stdout)
 
 
@@ -546,7 +576,7 @@ def public_and_wait():
     end = time.monotonic() + 12
     while not Path(os.environ["RELEASE"]).exists() and time.monotonic() < end:
         time.sleep(0.04)
-platform = Path(sys.argv[0]).name
+platform = Path(sys.argv[0]).stem
 def event(method, params):
     emit({"jsonrpc":"2.0","method":method,"params":params})
 def usage(turn, total, last):
@@ -620,18 +650,16 @@ class BackendOutcomes(unittest.TestCase):
         self.home = self.root / "foreman"
         (self.home / "cache").mkdir(parents=True)
         (self.root / "release").touch()
-        self.env = {"PATH":str(self.root) + os.pathsep + os.defpath, "FOREMAN_HOME":str(self.home),
-                    "FOREMAN_HOST":"test", "PYTHONDONTWRITEBYTECODE":"1", "RELEASE":str(self.root / "release")}
+        self.env = foreman_fixture.environment(self.root, FOREMAN_HOME=str(self.home), FOREMAN_HOST="test",
+                                               PYTHONDONTWRITEBYTECODE="1", RELEASE=str(self.root / "release"))
 
     def cli(self, *args):
         return subprocess.run([sys.executable, "-B", str(SCRIPTS / "foreman.py"), *args], cwd=self.root,
-                              env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+                              env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=20)
 
     def run_case(self, platform, case):
         self.env["FOREMAN_TEST_CASE"] = case
-        tool = self.root / platform
-        tool.write_text("#!" + sys.executable + "\n" + STREAM_PROVIDER)
-        tool.chmod(0o755)
+        foreman_fixture.program(self.root, platform, STREAM_PROVIDER)
         (self.home / "cache/status.json").write_text(json.dumps({f"login|{platform}/main":
             {"value":True,"checked":store.stamp(store.now()),"expires":"2099-01-01T00:00:00+00:00"}}))
         return self.cli("run", "--name", case, "-a", platform, "-m", "example", "--exact-model",
@@ -679,15 +707,14 @@ class PublicCommands(unittest.TestCase):
             config = {"reviews":{"work":group}, "display":{"native_claim_seconds":2},
                       "supervise":{"enabled":False}}
             (home / "config/config.json").write_text(json.dumps(config))
-            (root / "claude").write_text("#!" + sys.executable + "\n" + PROVIDER)
-            (root / "claude").chmod(0o755)
+            foreman_fixture.program(root, "claude", PROVIDER)
             events = root / "requests"
-            env = {"PATH":str(root) + os.pathsep + os.defpath, "FOREMAN_HOME":str(home),
-                   "FOREMAN_HOST":"test", "PYTHONDONTWRITEBYTECODE":"1", "FOREMAN_TEST_EVENTS":str(events)}
+            env = foreman_fixture.environment(root, FOREMAN_HOME=str(home), FOREMAN_HOST="test",
+                                              PYTHONDONTWRITEBYTECODE="1", FOREMAN_TEST_EVENTS=str(events))
             cli = [sys.executable,"-B",str(SCRIPTS / "foreman.py")]
             def launch(*args):
                 return subprocess.Popen(cli + list(args), env=env, cwd=root, stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
             owner = launch("review","--native","Check the report")
             tickets = home / "data/dispatch"
             deadline = time.monotonic() + 10
@@ -733,19 +760,17 @@ class PublicCommands(unittest.TestCase):
             home = base / "foreman"
             (home / "config").mkdir(parents=True)
             (base / "bin").mkdir()
-            executable = base / "bin" / "claude"
-            executable.write_text("#!" + sys.executable + "\n" + PROVIDER)
-            executable.chmod(0o755)
+            foreman_fixture.program(base / "bin", "claude", PROVIDER)
             group = {"members": [{"platform": "claude", "model": "sonnet"}]}
             config = {"panels":{"plan": group}, "reviews":{"work": {"members":group["members"]}},
                       "tiers":{"medium":[{"platform":"claude","model":"sonnet"}]}, "supervise":{"enabled":False}}
             (home / "config/config.json").write_text(json.dumps(config))
-            env = {"PATH": str(base / "bin") + os.pathsep + os.defpath, "FOREMAN_HOME":str(home),
-                   "FOREMAN_HOST":"test", "PYTHONDONTWRITEBYTECODE":"1", "FOREMAN_TEST_EVENTS":str(base / "events"),
-                   "FOREMAN_TEST_WRAP_JSON":"1"}
+            env = foreman_fixture.environment(base / "bin", FOREMAN_HOME=str(home), FOREMAN_HOST="test",
+                                              PYTHONDONTWRITEBYTECODE="1", FOREMAN_TEST_EVENTS=str(base / "events"),
+                                              FOREMAN_TEST_WRAP_JSON="1")
             def run(*args):
                 return subprocess.run([sys.executable,"-B",str(SCRIPTS / "foreman.py"),*args], cwd=project, env=env,
-                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
+                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=45)
             result = run("do", "--mode", "read", "--requirement", "audience=Maintainers",
                          "Inspect the API and report the result")
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)

@@ -11,7 +11,7 @@ Foreman 让宿主智能体跨平台派活、讨论和评审，也可以按阶段
 - 克隆仓库后运行 `install.py`；
 - 或者手工复制技能目录。
 
-支持的平台：Codex、Claude Code、Google Antigravity（agy）、Grok Build、Cursor，以及 OpenAI / Anthropic / Gemini / xAI API 和任意兼容 OpenAI 的接口（可自定义 base URL）。
+支持的平台：Codex、Claude Code、Google Antigravity（agy）、Grok Build、Cursor（已改名 Grok Build），以及 OpenAI / Anthropic / Gemini / xAI API 和任意兼容 OpenAI 的接口（可自定义 base URL）。
 
 Grok 和 Cursor 已支持，但默认关闭（`platforms.<名称>.enabled`）。
 
@@ -31,6 +31,17 @@ foreman relay connect 凭据 dot work               # 订阅 凭据 作为 dot �
 中继只用一个端口的明文 HTTP，内容用 Oblivious HTTP（RFC 9458，HPKE RFC 9180）加密、RFC 9421 Ed25519 签名；共用一个凭据，不需要证书。
 任何智能体只靠配置即可成为接收端平台。详见 [中继](docs/relay.md)。
 
+## 云端机器：Ubuntu、Windows、macOS
+
+```
+foreman cloud key                                # 存 Cursor 的 user API key
+foreman cloud add ubuntu --platform ubuntu       # 开一台机器（名字、数量自定）
+foreman cloud run ubuntu 'go test ./...'         # 拿回命令自己的输出、报错和退出码
+```
+
+机器长期保留、反复使用。运行任何 foreman 命令都会顺带在后台给闲置的机器保活，不往系统里装任何东西；`foreman cloud keepalive`
+立即保活并显示每台用时。机器被清理后，用到时自动重开并提示。不需要打开 Cursor 桌面版。详见 [云端机器](docs/cloud.md)。
+
 ## 能做什么
 
 - **按难度路由**：低 / 中 / 高 / 超难四档，每档是一串「平台 + 模型 + 强度」，各带整数 `priority`（0 = 不启用）。数字小的先用；同级的按任务均衡分配，一个对话始终留在开始它的那个目标上。
@@ -40,7 +51,7 @@ foreman relay connect 凭据 dot work               # 订阅 凭据 作为 dot �
 - **API 余额**：说一次余额，之后每次调用按 token 估算扣除，低于下限自动停用。API 只在你点名或配置里启用时才用。
 - **像 subagent 一样对话**：`send` 接着同一个对话；`show` 显示每一轮的请求、过程和回答；`watch` 实时看进度。
 - **靠规划互不影响**：写任务登记自己的可写范围（`--writes`，不给就是整个工作目录；临时目录始终可写）。范围重叠默认允许（规划已经让任务互不影响，比如两个任务都可写整个目录），只提示一句谁也在写；需要时用 `--on-conflict refuse|wait|isolate` 拒绝、排队或隔离运行：独立 git worktree / 分支或目录副本（`--isolate`），`foreman patch` 取它的改动。
-- **只读模式**：`--mode read` 用于一切不该改动东西的工作（审计、审查、调研、问答、分析、规划），各平台都真正只读；可以加 `--writes` 指定少数可写的地方（支持通配，如 `'**/.cache/**'` 表示各级目录下的 `.cache`），临时目录始终可写，其他地方的修改一律拒绝。
+- **只读模式**：`--mode read` 用于一切不该改动项目文件的工作（审计、审查、调研、问答、分析、规划）。临时目录和各类缓存（系统、应用、工具、项目自己的）始终可写，所以能跑测试和无界面 Chrome（Grok 的沙箱例外，只有临时目录可写）；可以加 `--writes` 指定其它可写的地方（支持通配，如 `'reports/**'`），其他地方的修改一律拒绝。评审和监督规则相同。
 - **统一审批链**：所有平台的权限请求走同一条链，审批者按你配的顺序：`rules`（规则）、`auto`（信任平台沙箱）、`allow` / `deny`、`model:<任意模型>`（让某个模型审）、`host`（派活的智能体或你本人，用 `foreman approvals / approve / deny`）。agy、Cursor 走 ACP，Claude Code 走它的 host 审批，Codex 走它的 app-server（命令都在 Codex 自己的沙箱里跑，只有要跳出沙箱时才来问，`auto` 永远不批这种请求）；Grok 没有可接管的接口，在自己的沙箱里运行。
 - **认得自己**：foreman 所在的平台加上它登录的那个账号就是「自己」，不分桌面版还是 CLI。请求命中自己（在 Claude Code 里说 `opus`、在 Codex 里说 `sol`）就用宿主自己的 subagent；只有同平台的另一个账号（如 `claude work`）或别的平台才通过 foreman 调用 CLI。
 - **像自己的 subagent 一样交接和商量**：`--context <文件>` 把你知道的（对话摘要、已定的事、已有结论）交给它。它需要决定时以 `QUESTION: ...` 结尾提问，由你设定的链来回答（`consult set`、`--consult`）：别的模型马上回答，或者交回派活的智能体（任务暂停，退出码 9，用 `foreman send` 回答后继续），它可以先和你、自己的 subagent 或别的 agent 商量再答。
@@ -248,7 +259,7 @@ foreman watch NAME --json --after 0 -f
 - 「改动的文件」是按整个仓库前后的 `git status` 对比得出的，同一仓库里并行的任务会看到彼此的改动。
 - API 的 agent 模式要把 key 放进智能体的环境变量（厂商 CLI 需要），智能体执行的命令理论上能把它打印出来。
 - 共享的文件（各平台的白名单）就是主账号的原文件：CLI 改写自己的设置时，所有共享它的账号都会变。不想受影响的账号用 `account share ... off`。
-- 只读阶段由原生沙箱约束 shell 写入。Codex 支持给已经识别的具体缓存目录增加写权限；配置排除的 glob 在这些缓存目录内由原生沙箱限制访问。没有可验证的只读 shell 隔离时，Foreman 只放行受限的查看命令，文件编辑仍单独审批。
+- 只读阶段由原生沙箱约束 shell 写入。Codex 支持给已经识别的具体缓存目录增加写权限；配置排除的 glob 在这些缓存目录内由原生沙箱限制访问。在 macOS 上，审批链为默认 `auto` 的 Codex 运行改用 Foreman 自己的限写沙箱，这样能启动 Chrome（`sandbox.chrome`，默认开）：`sandbox.caches` 和 `scratch.places` 里的缓存目录可写，项目文件不可写。它比 Codex 自带的沙箱宽：系统服务可以访问，Codex 状态目录除设置文件外可写；Chrome 在其中带 `--no-sandbox` 运行。没有可验证的只读 shell 隔离时，Foreman 放行什么都不写、或只写临时目录和缓存的命令；从命令文字看不出来的（跑测试、Chrome）交给一个模型判断。评审角色规则相同。文件编辑仍单独审批。
 - agy 在有审批链时的写任务走 ACP，它的终端沙箱没有网络（ACP 传不了打开网络的 `read_url` 授权）。其它运行不论只读还是写，都可以联网。
 - 同一台机器、同一个出口 IP，平台仍能看出这些账号来自同一设备；分开目录改变不了这一点。
 

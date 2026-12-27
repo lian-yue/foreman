@@ -28,14 +28,45 @@ def candidates(directory, job):
 
 
 def matches(directory, patterns, cd):
+    """Whether a folder is one of the places or lies in one, wherever it is."""
     from .approval import glob_match
-    for raw in patterns:
-        pattern = os.path.expandvars(os.path.expanduser(raw))
-        if not os.path.isabs(pattern) and not pattern.startswith("**/"):
-            pattern = str(Path(cd) / pattern)
-        pattern = pattern.replace(os.sep, "/")
+    for pattern in places(patterns, cd):
         name = directory.as_posix()
         if glob_match(name, pattern) or (pattern.endswith("/**") and glob_match(name, pattern[:-3])):
+            return True
+    return False
+
+
+def places(patterns, cd):
+    """Configured places as absolute patterns, `**/x` as given; one with an unset variable names nothing."""
+    out = []
+    for raw in patterns:
+        pattern = os.path.expandvars(os.path.expanduser(raw))
+        if "$" in pattern:
+            continue
+        if not os.path.isabs(pattern) and not pattern.startswith("**/"):
+            pattern = str(Path(cd) / pattern)
+        out.append(pattern.replace(os.sep, "/"))
+    return out
+
+
+def caches(config):
+    """Every configured scratch or cache place."""
+    return [*config["scratch"]["places"], *config["sandbox"]["caches"]]
+
+
+def in_cache(config, directory, cd):
+    """Whether a folder is a configured cache as seen from the run's folder. A project that itself
+    lives inside a cache folder (a copy under .cache/) is still a project: only what lies below the
+    folder both share counts."""
+    cd = Path(cd).resolve()
+    shared = Path(os.path.commonpath([cd, directory]))
+    below = Path("/", directory.relative_to(shared))
+    for pattern in places(caches(config), cd):
+        if pattern.startswith("**/"):
+            if matches(below, [pattern], cd):
+                return True
+        elif matches(directory, [pattern], cd) and not (shared == cd and matches(cd, [pattern], cd)):
             return True
     return False
 
@@ -114,7 +145,7 @@ def known(config, job, dirs):
         if type(override) is bool:
             return override
     for d in dirs:
-        if matches(d, settings["places"], job.cd):
+        if in_cache(config, d, job.cd):
             return True
         tag = d / "CACHEDIR.TAG"
         if tag.is_file() and not tag.is_symlink():
@@ -177,13 +208,14 @@ def classify(config, job, directories):
 
 
 def permits_all(config, job, paths, allow_review=False):
+    from . import roles
     if not paths or not config.get("scratch"):
         return False
-    groups = [candidates(Path(job.cd, path).resolve().parent, job) for path in paths]
+    groups = [candidates(Path(job.cd, path).resolve(), job) for path in paths]
     decisions = [known(config, job, ds) for ds in groups]
     if False in decisions:
         return False
-    if None in decisions and allow_review and config["scratch"]["review"] and not getattr(job, "role_input", False):
+    if None in decisions and allow_review and config["scratch"]["review"] and roles.may_consult(job):
         classify(config, job, (d for ds, decision in zip(groups, decisions) if decision is None for d in ds))
         decisions = [known(config, job, ds) for ds in groups]
     return all(v is True for v in decisions)
@@ -191,11 +223,8 @@ def permits_all(config, job, paths, allow_review=False):
 
 def shell_roots(config, job):
     """Concrete directories eligible for a read-only command's native sandbox at session start."""
-    if getattr(job, "role_input", False):
-        return []
-    settings = config.get("scratch", {})
     roots = []
-    for raw in [*settings.get("shell_roots", []), *settings.get("places", [])]:
+    for raw in caches(config):
         path = os.path.expanduser(os.path.expandvars(raw)).removesuffix("/**")
         if path.startswith("**/"):
             path = path[3:]

@@ -84,9 +84,26 @@ class RelayBase(unittest.TestCase):
                         task, 600)
 
     def cli(self, *args, input=None, code=0):
-        p = subprocess.run(CLI + list(args), input=input, capture_output=True, text=True, timeout=120, cwd=self.folder)
+        p = subprocess.run(CLI + list(args), input=input, capture_output=True, text=True, encoding="utf-8", timeout=120, cwd=self.folder)
         self.assertEqual(p.returncode, code, p.stdout + p.stderr)
         return p
+
+
+class RequestLog(RelayBase):
+    def test_each_request_logs_metadata_never_text(self):
+        sender, receiver = self.peer(), self.peer()
+        self.register(receiver)
+        with self.assertLogs("foreman.relay", level="INFO") as logs:
+            submitted = self.submit(sender, task="secret-task-text-417")
+            claimed = self.register(receiver)
+            with self.assertRaises(R.RelayError):
+                sender.call("/v1/status", {"task_id": "0" * 32})
+        lines = "\n".join(logs.output)
+        self.assertIn(f"/v1/submit 200", lines)
+        self.assertIn(f"task={submitted['task_id']}", lines)
+        self.assertRegex(lines, r"/v1/watch 200 \d+ms client=\S{8} task=" + claimed["task"]["task_id"])
+        self.assertRegex(lines, r"/v1/status 404 \d+ms .* error=")
+        self.assertNotIn("secret-task-text-417", lines)
 
 
 class Authentication(RelayBase):
@@ -253,7 +270,7 @@ class Resident:
 
     def __init__(self, test, *args):
         self.proc = subprocess.Popen(CLI + list(args), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True, cwd=test.folder)
+                                     stderr=subprocess.PIPE, text=True, encoding="utf-8", cwd=test.folder)
         self.lines = queue.Queue()
         threading.Thread(target=lambda: [self.lines.put(json.loads(line)) for line in self.proc.stdout],
                          daemon=True).start()

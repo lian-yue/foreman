@@ -30,7 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fm import accounts, activity, apis, catalog, operations, parallel, readable, roles, routing, status, store, supervise, workspace  # noqa: E402
+from fm import accounts, activity, apis, catalog, cloud, operations, parallel, readable, roles, routing, status, store, supervise, workspace  # noqa: E402
 from fm import relay_cli, relay_client  # noqa: E402
 from fm import request as req_mod  # noqa: E402
 from fm import run as runner  # noqa: E402
@@ -432,7 +432,7 @@ def cmd_watch(args):
                 run_dir, offset = rec["run_dir"], 0
                 log = Path(run_dir) / "progress.log"
             if log.exists():
-                with open(log, errors="replace") as f:
+                with open(log, encoding="utf-8", errors="replace") as f:
                     f.seek(offset)
                     sys.stdout.write(f.read())
                     offset = f.tell()
@@ -1286,7 +1286,8 @@ def cmd_migrate(args):
 WATCH_RELAY_HELP = """\
 foreman watch PLATFORM [--account NAME[,NAME...]] [--models ID,ID,...]   (receiving side, e.g. Dot)
   (`foreman relay connect CREDENTIAL PLATFORM ACCOUNT` saves the credential and runs the same.)
-  Start ONE receiver in the background and keep it running; it serves every task of its accounts.
+  A resident host can use one background receiver per queue. Turn-based Dot hosts can use the
+  supervised rolling policy below; it is not built into this command.
   It speaks JSON lines:
     stdout {"type":"ready",...,"rules":[...]}  online; "rules" is this contract
     stdout {"type":"task","task_id","conversation_id","model","effort","task","previous_agent_id",...}
@@ -1297,6 +1298,7 @@ foreman watch PLATFORM [--account NAME[,NAME...]] [--models ID,ID,...]   (receiv
     stdout {"type":"ack",...} / {"type":"error",...}
   Double async: dispatch each task line to a subagent at once and keep reading; push its output
   as it is produced, then exactly one answer/done or error; many conversations run at once.
+  Each receiver defaults to 8 unfinished tasks (platforms.<name>.watch_max_active).
   From any shell: foreman relay output|done|fail TASK_ID --conversation-id ID [--seq N] < text
   Details and a launcher example: docs/relay.md
 
@@ -1305,10 +1307,14 @@ Rules (also in the ready line):
 
 
 def main():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):      # Windows gives pipes a legacy code page
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="foreman", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     operations.register(sub)
     relay_cli.register(sub)
+    cloud.register(sub)
 
     r = sub.add_parser("run", help="run a task (by tier, or on what --use / -a names)")
     r.add_argument("prompt", nargs="*", help="Task or follow-up text. Use -f for a file.")
@@ -1404,7 +1410,7 @@ def main():
     w.add_argument("--account", help="relay receiver: accounts served, comma-separated (default: the default account).")
     w.add_argument("--models", help="relay receiver: comma-separated exact model IDs it can launch "
                                     "(remembered by the relay; required on an account's first watch).")
-    w.add_argument("--timeout", type=float, help="relay receiver: stop after this many seconds (default: run until stopped).")
+    w.add_argument("--timeout", type=float, help="relay receiver: fixed runtime limit in seconds, not an idle timeout (default: run until stopped).")
     w.set_defaults(fn=cmd_watch)
     ss = sub.add_parser("sessions", help="recent conversations")
     ss.add_argument("--limit", type=int, default=20, help="Maximum recent conversations to show (default 20).")
@@ -1516,6 +1522,8 @@ def main():
         # in a worktree or copy elsewhere).
         if rec.get("home_folder") or rec.get("cd"):
             store.START[0] = Path(rec.get("home_folder") or rec["cd"])
+    if args.cmd != "cloud":
+        cloud.keep_alive_in_background(store.load_config())
     try:
         args.fn(args)
     except (ValueError, OSError) as exc:

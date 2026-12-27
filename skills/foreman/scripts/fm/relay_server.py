@@ -29,6 +29,7 @@ from contextlib import contextmanager
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -43,6 +44,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import relay_crypto as C
 
 GATEWAY = "/.well-known/ohttp-gateway"
+# One line per request with metadata only (operation, status, time, IDs); never task text, answers or
+# keys. `foreman relay serve` sends it to stderr, so systemd keeps it in the journal.
+LOG = logging.getLogger("foreman.relay")
 KEYS_TYPE = "application/ohttp-keys"
 BUNDLE = "/foreman.tgz"                # the Foreman bundle deploy installed, for the python3-only line
 SIGNATURE_WINDOW = 15 * 60          # |server time - created| allowed, seconds
@@ -367,6 +371,18 @@ class Relay:
         signed body says which sender or receiver it is: it routes follow-ups and binds pushes to
         the receiver that claimed a task. It is not a security boundary: whoever holds the
         credential may do everything."""
+        meta = {}
+        started = time.monotonic()
+        status, body = self._dispatch(method, path, header, content, source, connected, meta)
+        task = meta.get("task_id")
+        if isinstance(body, dict) and not task:
+            task = body.get("task_id") or (body.get("task") or {}).get("task_id")
+        LOG.info("%s %s %d %dms client=%s task=%s%s", source or "-", path, status,
+                 (time.monotonic() - started) * 1000, (meta.get("client") or "-")[:8], task or "-",
+                 f" error={body['error']!r}" if status != 200 and isinstance(body, dict) and body.get("error") else "")
+        return status, body
+
+    def _dispatch(self, method, path, header, content, source, connected, meta):
         try:
             if method != "POST" or path not in self.operations:
                 raise Problem(404, "unknown operation")
@@ -397,6 +413,9 @@ class Relay:
             if not isinstance(args, dict):
                 raise Problem(400, "the body must be a JSON object")
             client = pattern(args.pop("client_id", None), HANDLE, "client_id")
+            meta["client"] = client
+            if isinstance(args.get("task_id"), str):
+                meta["task_id"] = args["task_id"][:64]
             self.rate.admit("client:" + client, now)
             if source:
                 self.rate.admit("ip:" + source, now, factor=4)
@@ -925,6 +944,7 @@ class Handler(BaseHTTPRequestHandler):
                                                           lambda: _connected(self.connection))
         except C.CryptoError:
             # RFC 9458 section 5.2: a request that does not decrypt gets a 400 without detail.
+            LOG.info("%s %s 400 request did not decrypt", self.client_address[0], GATEWAY)
             return self.respond(400, b"")
         self.respond(200, reply, C.RESPONSE_TYPE)
 
@@ -947,6 +967,7 @@ class Server(ThreadingHTTPServer):
 
     def process_request(self, request_socket, address):
         if not self.slots.acquire(blocking=False):
+            LOG.warning("%s connection closed: all %d request threads busy", address[0], MAX_THREADS)
             self.shutdown_request(request_socket)
             return
         request_socket.settimeout(60)

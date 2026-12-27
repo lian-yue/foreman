@@ -17,7 +17,7 @@ Foreman lets a host agent delegate tasks across providers, hold a discussion, re
 | Claude Code | `claude` | `CLAUDE_CONFIG_DIR` |
 | Google Antigravity | `agy` | a HOME of its own (own keychain on macOS) |
 | Grok Build | `grok` | `GROK_HOME` |
-| Cursor | `cursor-agent` | a HOME of its own, file credential store |
+| Cursor (renamed Grok Build) | `cursor-agent` | a HOME of its own, file credential store |
 | OpenAI / Anthropic / Gemini / xAI APIs, any OpenAI-compatible endpoint | — | one key per account, optional base URL |
 
 Grok and Cursor are supported but turned off by default (`platforms.<name>.enabled`).
@@ -39,6 +39,17 @@ conversation; `foreman relay status|tail|cancel TASK_ID`. The relay is plain HTT
 HPKE RFC 9180) encryption and RFC 9421 Ed25519 signatures; one shared credential, no certificates. Any agent can be a receiver
 platform through config alone. See [Relay](docs/relay.md).
 
+## Cloud machines: Ubuntu, Windows, macOS
+
+```
+foreman cloud key                                # store a Cursor user API key
+foreman cloud add ubuntu --platform ubuntu       # open a machine (any name, any number)
+foreman cloud run ubuntu 'go test ./...'         # its own output, errors and exit code
+```
+
+The machines are kept and reused. Any foreman command keeps the unused ones alive in the background, without installing anything
+in the operating system, and one that was cleaned up is opened again when needed. See [Cloud machines](docs/cloud.md).
+
 ## What it does
 
 - **Routing by difficulty.** Four tiers (low, medium, high, ultra); each is a list of provider + model + effort entries with an integer `priority` (0 = off). Lower priorities are tried first; candidates with the same priority share the work per task, and a conversation stays where it started.
@@ -48,7 +59,7 @@ platform through config alone. See [Relay](docs/relay.md).
 - **API balances.** State a balance once; every call's estimated cost is subtracted and the API stops below the reserve. APIs run only when asked for or routed to in config.
 - **Conversations like subagents.** `send` continues the same agent conversation; `show` prints every turn's request, steps and answer; `watch` follows a run live.
 - **Parallel work kept apart by plan.** Each writing run records its write scope (`--writes`, else its folder; temp folders always writable). Overlap is allowed by default (the plan keeps tasks apart) and noted; `--on-conflict refuse|wait|isolate` refuses, queues, or runs it in its own git worktree/branch or a copy (`--isolate`), with `foreman patch` for its diff.
-- **Read-only work.** `--mode read` for audits, reviews, research, questions, planning: read-only on every platform; `--writes '**/.cache/**'` (globs) leaves a few places writable, temp folders always; edits elsewhere are refused.
+- **Read-only work.** `--mode read` for audits, reviews, research, questions, planning: no project file changes on any platform. Temp folders and caches (system, application, tool or project) stay writable, so tests and headless Chrome run (Grok's sandbox allows only the temp folders); `--writes 'reports/**'` (globs) adds places; edits elsewhere are refused. Reviewers and supervisors follow the same rule.
 - **One approval chain for every platform.** `rules`, `auto`, `allow`/`deny`, `model:<any model>` and `host` (you or the dispatching agent, via `foreman approvals / approve / deny`), in the order you configure. agy and Cursor are asked over ACP, Claude Code over its host permission prompts, Codex over its app-server (commands stay in its sandbox; only requests to leave it are asked, and `auto` never allows those); Grok runs under its own sandbox.
 - **Knows its host.** The platform foreman runs inside, signed in as its own account (desktop app or CLI alike), is "self": a request for it (`opus` inside Claude Code, `sol` inside Codex) goes to the host's own subagent. Only another account of that platform (`claude work`) or another platform runs through foreman.
 - **Context and questions, like a subagent.** `--context <file>` hands it what you know (a summary, decisions, findings). When it needs a decision it ends with `QUESTION: ...`; a chain you set (`consult set`, `--consult`) answers: another model at once, or the dispatching agent (the run pauses, exit 9, and continues with `foreman send`), who may first talk it over with the user, its own subagent or other agents.
@@ -252,7 +263,7 @@ Extra accounts share, as far as they safely can, the platform's main setup (conf
 
 ## Known limits
 
-Read-only shell writes depend on native isolation. Codex can mount recognised concrete cache directories within its read-only profile. Exclusion globs restrict access inside those roots. Without an enforcing read-only shell sandbox Foreman permits a bounded set of inspection commands; file edits go through their own permission checks.
+Read-only shell writes depend on native isolation. Codex can mount recognised concrete cache directories within its read-only profile. Exclusion globs restrict access inside those roots. On macOS, Codex runs under the default `auto` approval use Foreman's own write-limiting sandbox instead, so that Chrome can start (`sandbox.chrome`, on by default): the cache folders in `sandbox.caches` and `scratch.places` are writable, project files are not. It is looser than Codex's own sandbox in what it leaves readable and reachable (system services, and Codex's state folder is writable apart from its settings), and Chrome runs with `--no-sandbox` inside it. Without an enforcing read-only shell sandbox Foreman permits commands that write nothing, or only temp folders and caches; what the text cannot tell (a test run, Chrome) one model judges. Reviewers follow the same rule. File edits go through their own permission checks.
 
 - agy and Cursor take the prompt as a command-line argument: very long briefs can hit the OS argument limit (the run then moves on to the next candidate), and local users can see the prompt in `ps`. Pass long material as files the agent reads.
 - "Files changed" is the repository's `git status` before and after: parallel runs in one repository see each other's edits.
@@ -263,9 +274,9 @@ Read-only shell writes depend on native isolation. Codex can mount recognised co
 
 ## Layout
 
-`scripts/foreman.py` (commands) on top of `scripts/fm/`: `store` (layered settings, files, locking), `status` (TTL cache, cooldowns), `providers` (per-platform accounts, identity, models, quota, account folders), `catalog` (per-account model lists), `models` (id → vendor/family/version, resolution), `request` (free text → provider/accounts/model/effort, account selector, host detection), `accounts`, `routing` (candidates, availability, balancing), `run` (attempts, fallback, transcripts, reports), `backends` (per-CLI command and output parsing), `approval` (the approval chain, writable places, read-only rules), `acp` (agy over the Agent Client Protocol), `claude_host` (Claude Code host permission prompts), `codex_server` (Codex app-server), `workspace` (write scopes, conflict policy, worktree / copy isolation, patches), `apis` + `api_call.py` (keys, balances, one-shot calls), `errors` (quota / 429 / reset times).
+`scripts/foreman.py` (commands) on top of `scripts/fm/`: `store` (layered settings, files, locking), `status` (TTL cache, cooldowns), `providers` (per-platform accounts, identity, models, quota, account folders), `catalog` (per-account model lists), `models` (id → vendor/family/version, resolution), `request` (free text → provider/accounts/model/effort, account selector, host detection), `accounts`, `routing` (candidates, availability, balancing), `run` (attempts, fallback, transcripts, reports), `backends` (per-CLI command and output parsing), `approval` (the approval chain, writable places, read-only rules), `scratch` (which folders are caches), `shell_effects` (what a command writes, read from its text), `seatbelt` (foreman's macOS sandbox for Codex, where Chrome starts), `acp` (agy and Cursor over the Agent Client Protocol), `claude_host` (Claude Code host permission prompts), `codex_server` (Codex app-server), `workspace` (write scopes, conflict policy, worktree / copy isolation, patches), `apis` + `api_call.py` (keys, balances, one-shot calls), `errors` (quota / 429 / reset times), `panel`, `roles`, `supervise`, `workflow` (discussions, reviews, supervision, staged delivery), `relay_*` ([relay](docs/relay.md)), `cloud` ([cloud machines](docs/cloud.md)).
 
-Tests: `python3 -m unittest discover -s tests` (decision logic only; they start no agent).
+Tests: `python3 -m unittest discover -s tests` (they start no real agent; the cloud, relay and protocol tests use local stand-ins).
 
 ## License
 

@@ -45,7 +45,7 @@ def _ancestor_host():
     for _ in range(25):
         try:
             out = subprocess.run(["ps", "-o", "ppid=,command=", "-p", str(pid)], capture_output=True,
-                                 text=True, timeout=5).stdout.strip()
+                                 text=True, encoding="utf-8", errors="replace", timeout=5).stdout.strip()
         except (OSError, subprocess.TimeoutExpired):
             return None
         if not out:

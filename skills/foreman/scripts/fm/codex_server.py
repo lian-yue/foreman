@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import activity, approval, consult, inbox, parallel, readable, scratch
+from . import activity, approval, consult, inbox, parallel, readable, scratch, seatbelt
 from .acp import Client
 from .backends import Result, codex_final_text, one_line
 from .store import now
@@ -48,7 +48,7 @@ def server_command(job):
         provider = {"name": "foreman", "base_url": base_url, "env_key": "FOREMAN_API_KEY", "wire_api": "responses"}
         cmd += ["-c", "model_provider=foreman", "-c",
                 "model_providers.foreman={" + ", ".join(f"{k}={json.dumps(v)}" for k, v in provider.items()) + "}"]
-    return cmd
+    return seatbelt.wrap(job, cmd)
 
 
 def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
@@ -169,7 +169,9 @@ def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
     client = Client(cmd, job.cd, env, run_dir, on_message, parallel.limits(config, job.run_name)["approval"])
     timed_out = False
     try:
-        roots = scratch.shell_roots(config, job) if approval.read_only(job) else []
+        own_sandbox = bool(getattr(job, "seatbelt", None))
+        prompt = seatbelt.brief(job, prompt)
+        roots = scratch.shell_roots(config, job) if approval.read_only(job) and not own_sandbox else []
         initialize = {"clientInfo": {"name": "foreman", "version": "1"}}
         if roots:
             initialize["capabilities"] = {"experimentalApi": True}
@@ -185,11 +187,14 @@ def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
         # and the user's own Codex rules let commands like `git commit` skip asking: read-only
         # runs could write.)
         settings = {"cwd": job.cd, "model": model, "approvalPolicy": "on-request", "sandbox": sandbox}
+        if own_sandbox:
+            # Foreman's sandbox around the whole process sets the limits: nothing to ask, nothing to leave.
+            settings.update(approvalPolicy="never", sandbox=SANDBOX["full"])
         if roots:
             settings.pop("sandbox")
             settings.update(permissions="foreman-scratch", config={"permissions": {
                 "foreman-scratch": scratch.codex_profile(config, job, roots)}})
-        if sandbox == "workspace-write":
+        if sandbox == "workspace-write" and not own_sandbox:
             settings["config"] = {"sandbox_workspace_write": {
                 "network_access": True,
                 "writable_roots": [str(Path(job.cd, d).resolve()) for d in job.add_dir or []]}}
@@ -214,7 +219,7 @@ def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
                 state.update(answer="", status=None, error=None)
             turn = {"threadId": tid, "input": [{"type": "text", "text": text}] + images, "effort": job.effort, "model": model}
             images = []                           # attached to the first turn only
-            if sandbox == "read-only" and not roots:
+            if sandbox == "read-only" and not roots and not own_sandbox:
                 # Read-only limits writing, not the network (the thread's read-only sandbox has none;
                 # only a turn's sandboxPolicy can turn it on).
                 turn["sandboxPolicy"] = {"type": "readOnly", "networkAccess": True}
@@ -269,17 +274,8 @@ def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
     except (RuntimeError, OSError) as e:
         res.errors.append(one_line(e, 500))
     finally:
-        try:
-            client.proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            client.proc.wait(timeout=10)
-        except Exception:
-            kill_tree(client.proc)
-        client.reader.join(timeout=1)
+        returncode = client.close(kill_tree)
         progress.close()
-        client.log.close()
     observed = [usage_by_turn[key].counts for key in requested_turns if key in usage_by_turn]
     if observed:
         counts = {k: sum(row[k] for row in observed) for k in TurnUsage.fields}
@@ -287,4 +283,4 @@ def run(config, job, model, prompt, run_dir, env, on_session, kill_tree):
                       "output": counts["outputTokens"]}
         res.usage = (f"in {counts['inputTokens']:,} (cached {counts['cachedInputTokens']:,}), "
                      f"out {counts['outputTokens']:,}, reasoning {counts['reasoningOutputTokens']:,}")
-    return res, timed_out, client.proc.returncode or 0
+    return res, timed_out, returncode

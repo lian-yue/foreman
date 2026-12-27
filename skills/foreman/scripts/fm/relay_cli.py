@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import io
 import json
+import logging
 import re
 import shlex
 import subprocess
@@ -35,6 +36,7 @@ def serve():
     key, seed = server_keys().load()
     relay = S.Relay(server_store(), key, S.C.public_raw(seed), lease=s["lease_seconds"],
                     grace=s["watch_grace_seconds"], rate_per_minute=s["rate_per_minute"])
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(levelname)s %(message)s")
     print(f"foreman relay: listening on {s.get('bind') or '0.0.0.0'}:{s['port']}", file=sys.stderr, flush=True)
     S.serve(relay, s.get("bind") or "0.0.0.0", s["port"], bundle=s.get("bundle"))
 
@@ -77,7 +79,7 @@ def _ssh(target_args, command, data=None, timeout=300):
 
 def public_host(target_args):
     """The address ssh actually connects to (`ssh -G` resolves aliases from ~/.ssh/config)."""
-    p = subprocess.run(["ssh", "-G", *target_args], capture_output=True, text=True, timeout=30)
+    p = subprocess.run(["ssh", "-G", *target_args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     for line in p.stdout.splitlines():
         key, _, value = line.partition(" ")
         if key == "hostname":
@@ -388,14 +390,18 @@ def register(sub):
     s = actions.add_parser("serve", help="run the relay in the foreground (deploy runs it under systemd)")
     s.set_defaults(fn=lambda a: _run(serve))
 
-    k = actions.add_parser("connect", help="save a credential; with a platform, keep running as its receiver")
+    k = actions.add_parser(
+        "connect", help="save a credential; with a platform, keep running as its receiver",
+        epilog="Each receiver defaults to 8 unfinished tasks (platforms.<name>.watch_max_active). "
+               "For supervised Dot subagent handoff (5 min / 300 s / 315 s), see foreman watch --help "
+               "and docs/relay.md. This command does not start successors itself.")
     k.add_argument("target", help="the credential string, or a saved relay name / host")
     k.add_argument("words", nargs="*", help="PLATFORM [ACCOUNT ...], e.g. dot work")
     k.add_argument("--platform", help="receive tasks of this platform (e.g. dot)")
     k.add_argument("--account", help="accounts served, comma-separated (default: the default account)")
     k.add_argument("--models", help="comma-separated exact model IDs this receiver can run (remembered)")
     k.add_argument("--name", help="name to save the relay under (default: its host)")
-    k.add_argument("--timeout", type=float, help="stop receiving after this many seconds")
+    k.add_argument("--timeout", type=float, help="fixed receiver runtime limit in seconds, not an idle timeout")
     k.set_defaults(fn=lambda a: _run(lambda: sys.exit(connect(a.target, a.words, a.platform, a.account, a.models,
                                                               a.name, a.timeout, _max_active(a.platform or (a.words or [None])[0])))))
 

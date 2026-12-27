@@ -44,6 +44,11 @@ keys change only then — redeploying, updating or restarting keeps them.
   passwordless sudo for the unit;
 - waits until the relay answers from this machine and prints the credential.
 
+The relay logs one line per request to the journal: source address, operation, status, time taken,
+the first 8 characters of the client ID and the task ID; never task text, answers or keys. Requests that
+do not decrypt and connections refused because every request thread is busy are logged too. Read them
+with `journalctl -u foreman-relay` on the host.
+
 Running it again updates the code and restarts only that unit. The relay listens on plain HTTP
 (`relay.port`, default 18765, `relay.bind` default 0.0.0.0); it needs no certificate.
 
@@ -74,7 +79,7 @@ All protection is in the message, from published standards:
 
 ## Receiver (Dot or another agent)
 
-Start ONE resident receiver in the background and keep it running:
+On a host that supports resident processes, one background receiver per queue is enough:
 
 ```
 foreman relay connect CREDENTIAL|NAME PLATFORM [ACCOUNT ...] [--models ID,ID,...]
@@ -97,9 +102,11 @@ claimed by exactly one of them. It speaks JSON lines:
 
 The same pushes work from any shell: `foreman relay output TASK_ID --conversation-id ID --seq N < chunk`,
 `foreman relay done TASK_ID --conversation-id ID [--agent-id ID] [< answer]`,
-`foreman relay fail TASK_ID --conversation-id ID < reason`. `foreman relay task TASK_ID` reads a
-claimed task again; `foreman relay bind TASK_ID --conversation-id ID --agent-id ID < text` verifies
-the exact text before dispatch and binds the agent.
+`foreman relay fail TASK_ID --conversation-id ID < reason`. The task line carries the exact text,
+so dispatch straight from it and compare locally; nothing more is fetched before dispatch.
+`foreman relay task TASK_ID` reads a claimed task again only to recover a lost line;
+`foreman relay bind TASK_ID --conversation-id ID --agent-id ID < text` asks the relay to compare a text
+and bind the agent, at the cost of one more round trip.
 
 How to run it (double async — the receiver never "finishes and exits"):
 
@@ -117,11 +124,33 @@ How to run it (double async — the receiver never "finishes and exits"):
   task_id twice.
 - **Check running subagents every few minutes** and push their progress as output.
 - On a `cancel` line, stop that subagent and push nothing more for it.
-- **If the agent only runs in turns**: wake every 5 minutes and block on the stream for 315 s per
-  turn (15 s overlap; if turns cannot overlap, end at 285 s); resume after the last line read; first
-  push results of tasks dispatched in earlier turns.
+- **For a turn-based Dot host**, use the rolling subagent policy below instead of running the receiver
+  in the main conversation.
 - **After Foreman is updated, restart completely**: stop the receiver and its `tail -f`, start a new
   receiver with fresh files and a new `tail -f` on its new output.
+
+### Rolling receivers on turn-based Dot hosts / 在按轮执行的 Dot 中接班
+
+This is a host supervisor policy, not a built-in mode of `foreman watch` or `relay connect`.
+
+- Start the listener in a dedicated native subagent, not in the main conversation. Keep reception
+  separate from execution: dispatch a claimed task to its execution subagent, keeping its original
+  task and conversation IDs, exact model and effort, and wait for the relay's final acknowledgment.
+- Every **5 minutes**, start **one** successor for the same platform/account. Older receivers may
+  overlap while draining; there is **no fixed simultaneous receiver cap**. Do not start more than
+  one successor for the same scheduled tick.
+- Each Dot receiver can hold **up to 8 unfinished tasks**; keep claiming and dispatching asynchronously until that limit or the startup cutoff. The number of receivers is a separate setting; the rolling schedule has no fixed receiver cap.
+- At **300 seconds from process startup**, stop requesting new claims. The successor handles new
+  work. Finish and acknowledge any tasks already claimed, even if they run past the cutoff.
+- At **315 seconds from process startup**, exit if **currently idle**. A claim or result
+  awaiting confirmation is not idle. If still busy at 315 seconds, finish the outstanding work and
+  exit once idle; do not start a new 315-second countdown.
+- Do not use `--timeout 315` to implement this policy: that option is a fixed runtime timeout,
+  not an idle timeout. A host scheduling delay can leave a gap between receivers.
+
+中文速查：用原生子代理运行接收端，每 5 分钟启动一个接班，接收端数量不设固定上限，每个接收端最多持有 8 条未完成任务，可异步派发；
+进程启动满 300 秒停止领新任务，旧任务继续执行并回传；
+启动满 315 秒且当下空闲才退出。若届时仍忙，等任务完成并确认后即可退出，不再计时。
 
 A receiver's long-poll keeps the leases of the tasks it holds. When it stops, those tasks stay
 claimed by it (pushes from a shell still work); after `relay.lease_seconds` (300) without contact

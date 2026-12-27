@@ -23,7 +23,7 @@ nothing: the platform's sandbox alone governs the run, as without approvals.
 
 What a command writes is read from its text (shell_effects: compound commands, redirections, cd,
 heredocs, sh -c ...). In a read-only run no sandbox confines, a command runs only when everything
-it writes lies in the run's writable places; what the text cannot tell (a Python script, an
+it writes lies in the run's writable places or a cache; what the text cannot tell (a Python script, an
 unknown program) is judged by a model (reviews.commands), which answers in the same terms.
 """
 import fnmatch
@@ -34,6 +34,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import audit, shell_effects, store
+
+READ_NOTE = ("READ-ONLY TASK: change no project files. Cache and temp folders may be written, and tests and "
+             "headless Chrome may run. A command that would change anything else is refused; then go on with "
+             "what you have and still answer.\n\n")
+
 
 @dataclass
 class Request:
@@ -73,13 +78,13 @@ def _match(pattern, req, path=None):
     return any(fnmatch.fnmatch(s, glob) for s in subjects if s)
 
 
-def glob_match(path, pattern):
-    """Path globs: `**` any number of folders (none included), `*` / `?` within one name."""
-    import re
+def glob_regex(pattern):
+    """A path glob as a regular expression: `**` any number of folders (none included), `*` / `?`
+    within one name. Kept to POSIX extended syntax, which the macOS sandbox reads too."""
     out, i = "", 0
     while i < len(pattern):
         if pattern.startswith("**/", i):
-            out, i = out + "(?:.*/)?", i + 3
+            out, i = out + "(.*/)?", i + 3
         elif pattern.startswith("**", i):
             out, i = out + ".*", i + 2
         elif pattern[i] == "*":
@@ -87,8 +92,13 @@ def glob_match(path, pattern):
         elif pattern[i] == "?":
             out, i = out + "[^/]", i + 1
         else:
-            out, i = out + re.escape(pattern[i]), i + 1
-    return re.fullmatch(out, path) is not None
+            out, i = out + ("\\" if pattern[i] in ".^$+(){}[]|\\" else "") + pattern[i], i + 1
+    return out
+
+
+def glob_match(path, pattern):
+    import re
+    return re.fullmatch(glob_regex(pattern), path) is not None
 
 
 def read_only(job):
@@ -114,6 +124,11 @@ def _roots(job, temp):
         resolved = str(Path(g[:cut]).resolve()) if cut else g
         out.append(resolved.rstrip("/") + ("/" + g[cut:].lstrip("/") if cut < len(g) else ""))
     return out
+
+
+def own_roots(job):
+    """The run's own writable places, without the temp folders."""
+    return _roots(job, False)
 
 
 def writable_roots(job):
@@ -257,7 +272,7 @@ def by_host(config, job, req, run_name, echo, hint=""):
             fd = os.open(q / f"{n}.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
             continue
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(json.dumps(entry, indent=1, ensure_ascii=False))
         break
     rid = str(n)
@@ -286,30 +301,35 @@ def command_effects(job, command):
     return shell_effects.analyze(command or "", job.cd)
 
 
-def _outside(effects, job):
-    return [t for t in effects.targets if not _writable(t.path, job, tree=t.tree)]
+def _outside(config, job, effects):
+    """What a command writes outside the run's writable places and the caches. A whole folder counts as
+    cache only below one: clearing a cache's own root is not a use of it."""
+    from . import scratch
+    out = [t for t in effects.targets if not _writable(t.path, job, tree=t.tree)]
+    return [t for t in out if not scratch.permits_all(
+        config, job, [os.path.dirname(t.path) if t.tree else t.path], allow_review=True)]
 
 
-def _confinement(job, effects):
-    """(allowed?, why) for a command's effects against the run's writable places."""
+def _confinement(config, job, effects):
+    """(allowed?, why) for a command's effects against the run's writable places and the caches."""
     if effects.unbounded:
         return False, "changes more than files: " + "; ".join(effects.unbounded[:3])
-    outside = _outside(effects, job)
+    outside = _outside(config, job, effects)
     if outside:
         return False, "writes outside the writable places: " + ", ".join(
             t.path + ("/**" if t.tree else "") for t in outside[:3])
     if effects.unknown:
         return False, "cannot tell what it writes: " + "; ".join(effects.unknown[:3])
-    return True, "writes only inside the writable places" if effects.targets else "writes nothing"
+    return True, "writes only inside the writable places or caches" if effects.targets else "writes nothing"
 
 
 def _confined_command(config, job, req, echo):
     """A command in a read-only run that no sandbox confines. Its text decides what it can; a
     model judges only the parts the text cannot tell, and only when nothing already refuses it."""
     effects = command_effects(job, req.command)
-    if effects.unknown and not effects.unbounded and not _outside(effects, job):
+    if effects.unknown and not effects.unbounded and not _outside(config, job, effects):
         effects = _judged_effects(config, job, req, effects)
-    ok, why = _confinement(job, effects)
+    ok, why = _confinement(config, job, effects)
     echo(f"{'allowed' if ok else 'DENIED'} (read-only run): {req.kind}: {one(req.subject(), 160)} - {why}")
     return ok, "read-only command" if ok else "read-only", why
 
@@ -320,7 +340,7 @@ Command:
 {command}
 Local analysis of the command text could not tell: {reasons}.
 {materials}
-Count as a write anything that creates, changes, moves or deletes a file or folder on this machine, including through programs the command starts. Do not count output to the terminal or /dev/null, the temp folders, or a tool's own cache under the user's cache folder.
+Count as a write anything that creates, changes, moves or deletes a file or folder on this machine, including through programs the command starts. Do not count output to the terminal or /dev/null, the temp folders, or cache folders of any kind: the system's, an application's (a browser's own profile and cache too), a tool's or the project's own (.cache, __pycache__ and the like, or one the project's rules name).
 A command that runs a project's tests counts only the files its own options name (output, coverage or profile files); what the test code itself writes does not count.
 Set "unbounded" when it changes something that is not a file (processes, services, system settings, a remote server or repository) or when the places it writes cannot be listed.
 Return one JSON object: {{"writes": true or false, "paths": [absolute paths, or paths relative to the folder; a folder followed by /** for everything inside it], "unbounded": true or false, "reason": "short evidence"}}."""
@@ -385,7 +405,7 @@ def _judged_effects(config, job, req, effects):
             judged.unbounded.append("refused by an audit correction")
         return judged
     settings = (config.get("reviews") or {}).get("commands") or {}
-    if getattr(job, "role_input", False) or not settings.get("members") or getattr(job, "roles", None) is None:
+    if not roles.may_consult(job) or not settings.get("members") or getattr(job, "roles", None) is None:
         return effects
     materials = _effects_materials(effects)
     prompt = COMMAND_EFFECTS_PROMPT.format(cwd=job.cd, command=req.command, reasons="; ".join(effects.unknown),
@@ -418,7 +438,7 @@ def _judged_effects(config, job, req, effects):
     judged = shell_effects.Effects(targets=list(effects.targets), unbounded=list(effects.unbounded))
     for _, answer in answers:
         judged.merge(answer)
-    ok, why = _confinement(job, judged)
+    ok, why = _confinement(config, job, judged)
     audit.record(job, "approval", req.command,
                  {"decision": ok, "votes": [{"member": who, "reason": why} for who, _ in answers]},
                  source="reviews.commands", key=correction_key(job, req))
@@ -447,11 +467,9 @@ def _decide(config, job, req, run_name, echo):
     """(allow?, who decided, why) for one request, walking the chain.
     A read-only run never gets an edit outside its writable places. Without a real read-only
     sandbox its commands are decided here, by what they write (_confined_command), not by the
-    chain; with one, a command that writes only inside the writable places passes and the rest go
+    chain; with one, a command that writes only inside the writable places or caches passes and the rest go
     to the chain. "--always" answers repeat exactly."""
     from . import scratch
-    if getattr(job, "role_input", False) and req.kind not in ("read", "fetch"):
-        return False, "read-only", "review roles can only inspect evidence"
     if any(_match(p, req) for p in config.get("approval", {}).get("deny", ())):
         return False, "rules", "configured deny"
     key = (req.kind, req.subject(), req.escalation)
@@ -471,7 +489,7 @@ def _decide(config, job, req, run_name, echo):
     if key in (getattr(job, "always", None) or set()):
         return True, "always", "approved before with --always"
     if ro and req.kind == "execute":
-        ok, why = _confinement(job, command_effects(job, req.command))
+        ok, why = _confinement(config, job, command_effects(job, req.command))
         if ok:
             echo(f"allowed (read-only command): {one(req.command, 160)} - {why}")
             return True, "read-only command", why

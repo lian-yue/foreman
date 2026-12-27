@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 
 from .store import now
-from . import activity, readable
+from . import activity, approval, readable, seatbelt
 
 class Result:
     def __init__(self):
@@ -235,9 +235,16 @@ class ProgressLog:
             self._write(f"done ({e.get('subtype')})")
 
 
+def schema_argument(path):
+    """A schema file as one line: a Windows .cmd program (npm's claude) loses everything after a newline."""
+    return json.dumps(json.loads(Path(path).read_text(encoding="utf-8")), separators=(",", ":"))
+
+
 def codex_cmd(args, model, run_dir, prompt):
     last = run_dir / "final.md"
     sandbox = {"read": "read-only", "write": "workspace-write", "full": "danger-full-access"}[args.mode]
+    if getattr(args, "seatbelt", None):
+        sandbox, prompt = "danger-full-access", seatbelt.brief(args, prompt)    # foreman's own sandbox limits it
     common = ["--json", "-o", str(last), "--skip-git-repo-check", "-m", model,
               "-c", f"model_reasoning_effort={args.effort}",
               "-c", f"sandbox_mode={sandbox}", "-c", "approval_policy=never"]
@@ -260,7 +267,7 @@ def codex_cmd(args, model, run_dir, prompt):
         cmd = ["codex", "exec", "resume"] + common
         for img in args.image or []:
             cmd += [f"--image={img}"]          # -i takes several values and would eat the "-"
-        return cmd + (["--last"] if args.resume == "last" else [args.resume]) + ["-"], prompt
+        return seatbelt.wrap(args, cmd + (["--last"] if args.resume == "last" else [args.resume]) + ["-"]), prompt
     cmd = ["codex", "exec"] + common + ["-C", args.cd]
     if getattr(args, "single_turn", False):
         cmd.append("--ephemeral")          # nothing resumes it: save no session files
@@ -268,7 +275,7 @@ def codex_cmd(args, model, run_dir, prompt):
         cmd += ["--add-dir", d]
     for img in args.image or []:
         cmd += [f"--image={img}"]          # -i takes several values and would eat the "-"
-    return cmd + ["-"], prompt
+    return seatbelt.wrap(args, cmd + ["-"]), prompt
 
 
 def codex_final_text(item):
@@ -351,7 +358,7 @@ def grok_cmd(args, model, run_dir, prompt):
         for d in args.add_dir or []:
             cmd += ["--add-dir", d]
     if args.schema:
-        cmd += ["--json-schema", Path(args.schema).read_text(encoding="utf-8")]
+        cmd += ["--json-schema", schema_argument(args.schema)]
     if args.image:
         raise RuntimeError("grok backend: image attachments aren't supported by this wrapper")
     return cmd, None
@@ -432,7 +439,7 @@ def claude_cmd(args, model, run_dir, prompt):
         # as conversations in Claude's session lists).
         cmd += ["--no-session-persistence"]
     if args.schema:
-        cmd += ["--json-schema", Path(args.schema).read_text(encoding="utf-8")]
+        cmd += ["--json-schema", schema_argument(args.schema)]
     if getattr(args, "budget_cap", None):
         cmd += ["--max-budget-usd", f"{args.budget_cap:.2f}"]
     if args.image:
@@ -561,7 +568,6 @@ def gemini_tool(step):
 # Both modes: the sandbox's network follows the read_url grants, and the network isn't limited.
 GEMINI_READ_SETTINGS = json.dumps({"permissions": {"deny": ["write_file(*)"], "allow": ["read_url(*)"]}})
 GEMINI_WRITE_SETTINGS = json.dumps({"permissions": {"allow": ["read_url(*)"]}})
-GEMINI_READ_NOTE = "READ-ONLY TASK: do not create, edit or delete any file, by tool or by shell command.\n\n"
 
 
 def gemini_cmd(args, model, run_dir, prompt):
@@ -569,7 +575,7 @@ def gemini_cmd(args, model, run_dir, prompt):
     ends with no answer), so every mode must leave nothing to ask: the default permission mode
     plus --sandbox runs commands and edits inside the folder on its own."""
     if args.mode == "read":
-        prompt = GEMINI_READ_NOTE + prompt
+        prompt = approval.READ_NOTE + prompt
     cmd = ["agy", "-p", prompt, "--output-format", "stream-json", "--model", model]
     if args.mode == "read":
         cmd += ["--sandbox", "--settings", GEMINI_READ_SETTINGS]

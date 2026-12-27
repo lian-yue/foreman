@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import foreman_fixture
 from foreman_fixture import SCRIPTS
 from fm import forecast, routing, status, store
 from fm.providers import all_providers
@@ -48,15 +49,13 @@ class Estimates(unittest.TestCase):
         configdir = self.home / "config"
         configdir.mkdir()
         (configdir / "config.json").write_text(json.dumps({"accounts":{"agy":{"main":{"email":"fixture@example.org"}}}}))
-        fake = self.home / "agy"
-        fake.write_text("#!/bin/sh\nexit 1\n")
-        fake.chmod(0o755)
+        foreman_fixture.program(self.home, "agy", "raise SystemExit(1)\n")
         status.put("login|agy/main", True, self.config)
         status.put("plan|agy/main", "Example subscription", self.config)
         status.put("quota|agy/main", [dict(window, reset=store.stamp(reset))], self.config)
         env = dict(os.environ, PATH=str(self.home)+os.pathsep+os.defpath, FOREMAN_HOME=str(self.home), FOREMAN_HOST="test")
         r = subprocess.run([sys.executable,"-B",str(SCRIPTS/"foreman.py"),"status","agy/main","--json"],cwd=self.home,
-                           env=env, capture_output=True,text=True,check=True)
+                           env=env, capture_output=True,text=True, encoding="utf-8",check=True)
         account, = json.loads(r.stdout)["accounts"]
         q, = account["quota"]
         self.assertEqual(q["token_estimate"]["total_tokens"], [9090,13334])

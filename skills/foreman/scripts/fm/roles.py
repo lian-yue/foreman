@@ -68,6 +68,15 @@ def fixed_context(job, sessions=None):
     return fixed
 
 
+def may_consult(job):
+    """Whether this run may ask a model about its own requests. A reviewer may; the member it asks
+    may not ask another in turn."""
+    if not getattr(job, "role_input", False):
+        return True
+    parent = activity.link(job.run_name)["parent"]
+    return not store.read_json(store.SESSIONS_FILE, {}).get(parent, {}).get("role_input")
+
+
 def role_context(job, role):
     return dict(fixed_context(job), role=role)
 
