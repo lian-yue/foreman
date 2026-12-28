@@ -121,13 +121,18 @@ def share_tree(real, dest, shared, nested=None):
             _link(entry, target)
 
 
+# An account's own keychain. Not "login.keychain-db": macOS refuses `security unlock-keychain -p` for
+# that name whatever the password, so after a restart every read of it would ask the user.
+KEYCHAIN = Path("Library", "Keychains", "foreman.keychain-db")
+
+
 def isolated_home(home, nested, own_words=()):
     """A HOME for one extra account of a platform with no config-dir variable. Everything in the real
     HOME is linked in for the agent's own commands (git config, toolchains...), except Library and
     the platform's folders, which `nested` mirrors by whitelist. macOS keychain lookups follow HOME,
     so the account gets a keychain of its own (empty password, never auto-locked, unlocked before
-    each use); Preferences are linked one by one except the keychain search list, so the real search
-    list is never touched and no "keychain not found" dialog comes up."""
+    each use) as the default one of that HOME; Preferences are linked one by one except the keychain
+    search list, so the real search list is never touched and no "keychain not found" dialog comes up."""
     home.mkdir(parents=True, exist_ok=True)
     tops = {d.split("/")[0] for d in APP_DATA_DIRS}
     for entry in REAL_HOME.iterdir():
@@ -159,12 +164,15 @@ def isolated_home(home, nested, own_words=()):
             if entry.name != "com.apple.security.plist":
                 _link(entry, prefs / entry.name)
     if sys.platform == "darwin" and shutil.which("security"):
-        kc = lib / "Keychains" / "login.keychain-db"
+        kc = home / KEYCHAIN
         env = dict(os.environ, HOME=str(home))
         if not kc.exists():
             kc.parent.mkdir(exist_ok=True)
             run_quiet(["security", "create-keychain", "-p", "", str(kc)], env=env)
             run_quiet(["security", "set-keychain-settings", str(kc)], env=env)
+        if not (lib / "Preferences" / "com.apple.security.plist").exists():
+            run_quiet(["security", "list-keychains", "-s", str(kc)], env=env)
+            run_quiet(["security", "default-keychain", "-s", str(kc)], env=env)
         run_quiet(["security", "unlock-keychain", "-p", "", str(kc)], env=env)
 
 
@@ -630,9 +638,8 @@ class Agy(Provider):
         if sys.platform != "darwin":
             return None
         cmd = ["security", "find-generic-password", "-s", "gemini", "-a", "antigravity"]
-        kc = home / "Library" / "Keychains" / "login.keychain-db"
         if self.account_dir(account) is not None:
-            cmd.append(str(kc))
+            cmd.append(str(home / KEYCHAIN))
         code, _, _ = run_quiet(cmd, timeout=3)
         return True if code == 0 else False if code == 44 else None
 
@@ -651,8 +658,7 @@ class Agy(Provider):
 
     def quota(self, account):
         """`agy -p /usage`: one line per bucket (pool, window, percent left, reset)."""
-        home = self.account_dir(account)
-        code, out, _ = run_quiet(["agy", "-p", "/usage"], timeout=30, env=home_env(home) if home else None)
+        code, out, _ = run_quiet(["agy", "-p", "/usage"], timeout=30, env=self.env(account))
         rows = []
         for line in out.splitlines() if not code else []:
             cols = line.split("\t")
