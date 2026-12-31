@@ -19,7 +19,7 @@ A new machine starts on an environment named `foreman-<platform>` without a repo
 
 | Command | Does |
 | --- | --- |
-| `foreman cloud run MACHINE 'COMMAND'` | Runs it (Windows: PowerShell; the others: bash). Prints its output and errors and exits with its code; 125 means it was not run |
+| `foreman cloud run MACHINE 'COMMAND'` | Runs it in PowerShell on Windows or bash elsewhere. Returns the command's output, errors and exit code when confirmed. For 125, check stderr |
 | `foreman cloud run MACHINE -f script.sh` | The same with a local script file |
 | `foreman cloud files MACHINE`, `get MACHINE [PATH...] -o DIR` | Lists or fetches files the machine left in its artifacts folder (`/opt/cursor/artifacts`) |
 | `foreman cloud desktop MACHINE 'TASK' -o DIR` | Has the task done on the machine's desktop and fetches a screenshot |
@@ -28,7 +28,9 @@ A new machine starts on an environment named `foreman-<platform>` without a repo
 
 MACHINE is a registered name, or a platform, which means its first registered machine.
 
-- **Output is the command's own.** Cursor has no public shell API, so the machine's agent is told to run the script, and foreman prints the result of that tool call from the event stream. If the agent ran anything else, the command fails instead of showing its output.
+- **Check stderr before acting on 125.** A local failure before submission says `command not submitted`. Once a prompt may have reached the service, a lost reply, an interrupted wait, a different script or a missing exit code can leave the `command outcome unknown`. Both cases return 125. For an unknown outcome, use the reported agent and run IDs when available to check the original task. Do not submit it again. A disconnected event stream resumes after the last complete event without resending the prompt.
+- **Output is the command's own.** Cursor has no public shell API, so foreman checks the shell tool's script and reads its result from the event stream. A command can itself exit with 125. In that case foreman also reports `exitCode=125` and the IDs on stderr. A failure while waiting for the end of the run or saving local machine state after a confirmed result produces a warning and preserves the command's code.
+- **Downloads are published one file at a time.** Both `get` and `desktop` write to a temporary file beside the destination. They check the byte count against the artifact size and HTTP length whenever supplied. Only a completed download replaces the destination. If neither length is available, an early clean EOF cannot be distinguished from a complete file.
 - **The folder carries over.** A command starts where the last one on that machine ended, so begin with `cd` to the folder you mean.
 - **Several machines run at the same time**; each takes one command at a time (another gets `agent_busy`).
 - **Ten minutes.** The machine moves a longer command to the background and its exit code is lost. Start it detached with its output in a file, and read the file with another `run` every few minutes, which also keeps the machine awake. On macOS `nohup` is not enough: what stays in the command's session ends with it, so start the work in a session of its own (for example `python3 -c 'import subprocess; subprocess.Popen(["bash", "work.sh"], start_new_session=True)'`).

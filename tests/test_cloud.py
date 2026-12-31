@@ -1,5 +1,7 @@
 """Cloud machines, against a local stand-in for the Cloud Agents API."""
+import argparse
 import copy
+import io
 import json
 import subprocess
 import sys
@@ -7,7 +9,9 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -20,11 +24,15 @@ class Service(BaseHTTPRequestHandler):
     """Agents run what the prompt's code block says; `state` steers and records it."""
     state = {}
 
-    def reply(self, data, status=200, kind="application/json"):
+    def reply(self, data, status=200, kind="application/json", length=None):
         body = data if isinstance(data, bytes) else json.dumps(data).encode()
         self.send_response(status)
+        if status == HTTPStatus.NO_CONTENT:
+            return self.end_headers()
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes 0-{len(body) - 1}/*")
         self.send_header("Content-Type", kind)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(body) if length is None else length))
         self.end_headers()
         self.wfile.write(body)
 
@@ -32,21 +40,45 @@ class Service(BaseHTTPRequestHandler):
         s = self.state
         if self.path.startswith("/file"):
             s["file_auth"] = self.headers.get("Authorization")
-            return self.reply(b"picture", kind="image/png")
+            if s.get("broken_chunk"):
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"7\r\nshort")
+                return
+            return self.reply(s.get("file", b"picture"), status=s.get("file_status", HTTPStatus.OK),
+                              kind="image/png", length=s.get("length"))
         assert self.headers["Authorization"] == "Bearer secret"
         if self.path == "/environments":
             return self.reply({"items": [{"name": n} for n in s["environments"]]})
         if self.path.endswith("/artifacts"):
-            return self.reply({"items": [{"path": p, "sizeBytes": 7} for p in s["artifacts"]]})
+            size = s.get("size", 7)
+            return self.reply({"items": [{"path": p} if size is None else {"path": p, "sizeBytes": size}
+                                         for p in s["artifacts"]]})
         if "/artifacts/download" in self.path:
             return self.reply({"url": f"http://127.0.0.1:{self.server.server_port}/file"})
         if self.path.endswith("/stream"):
+            last = self.headers.get("Last-Event-ID")
+            s.setdefault("cursors", []).append(last)
+            if "desktop" in s:
+                return self.reply(b'event: result\ndata: {"status":"FINISHED"}\n\n', kind="text/event-stream")
+            if s.get("partial") and last is None:
+                return self.reply(b'id: 0\nevent: status\ndata: {}\n\nid: 1\nevent: interaction_update\ndata: {',
+                                  kind="text/event-stream")
             script = s["prompts"][-1].split("```")[1].split("\n", 1)[1].rstrip("\n")
+            value = {"stdout": s.get("out", "out\n"), "stderr": "err\n"}
+            if not s.get("no_code"):
+                value["exitCode"] = s.get("code", 3)
             done = {"type": "tool-call-completed", "toolCall": {"type": "shell", "args": {"command": s.get("ran", script)},
-                    "result": {"value": {"stdout": s.get("out", "out\n"), "stderr": "err\n", "exitCode": 3}}}}
+                    "result": {"value": value}}}
             events = [("1", "interaction_update", done), ("2", "result", {"status": "FINISHED", "text": "done"})]
-            if s.get("cut") and not self.headers.get("Last-Event-ID"):
+            if last == "1" or s.get("no_shell"):
+                events = events[1:]
+            if s.get("cut") and not last:
                 events = [("0", "status", {"status": "RUNNING"})]          # the connection ends early once
+            if s.get("bad_end"):
+                return self.reply(f"event: interaction_update\ndata: {json.dumps(done)}\n\nevent: result\ndata: {{\n\n".encode(),
+                                  kind="text/event-stream")
             return self.reply("".join(f"id: {i}\nevent: {n}\ndata: {json.dumps(d)}\n\n" for i, n, d in events).encode(),
                               kind="text/event-stream")
         return self.reply({"id": "x"})
@@ -65,7 +97,12 @@ class Service(BaseHTTPRequestHandler):
         if s.get("busy"):
             return self.reply({"code": "agent_busy"}, 409)
         s["prompts"].append(body["prompt"]["text"])
-        return self.reply({"run": {"id": "r"}}, 201)
+        if s.get("drop_reply"):
+            self.close_connection = True
+            return
+        if "desktop" in s:
+            s["artifacts"] = ["artifacts/" + s["prompts"][-1].split("`")[1]]
+        return self.reply({"run": {"id": s.get("run_id", "r")}}, 201)
 
     def log_message(self, *args):
         pass
@@ -87,6 +124,75 @@ class Cloud(unittest.TestCase):
     def idle(self, *names, hours=30):
         for name in names:
             cloud.note(name, used=store.stamp(store.now() - timedelta(hours=hours)))
+
+    def cli(self, *args):
+        parser = argparse.ArgumentParser()
+        cloud.register(parser.add_subparsers())
+        parsed = parser.parse_args(["cloud", *args])
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(store, "load_config", return_value=self.config), redirect_stdout(out), redirect_stderr(err), \
+                self.assertRaises(SystemExit) as result:
+            parsed.fn(parsed)
+        return result.exception.code, out.getvalue(), err.getvalue()
+
+    def test_partial_event_resumes_at_last_complete_id(self):
+        cloud.add(self.config, "u", "ubuntu", "bc-mine", "main")
+        self.state["partial"] = True
+        self.assertEqual(self.cli("run", "u", "ls"), (3, "out\n", "err\n"))
+        self.assertEqual(self.state["cursors"], [None, "0"])
+        self.assertEqual(len(self.state["prompts"]), 1)
+
+    def test_run_before_submit(self):
+        code, _, err = self.cli("run", "u", "ls")
+        self.assertEqual(code, 125)
+        self.assertIn("not submitted", err)
+        self.assertEqual(self.state["prompts"], [])
+
+    def test_run_unknown_outcomes(self):
+        cloud.add(self.config, "u", "ubuntu", "bc-mine", "main")
+        for fault in ({"drop_reply": True}, {"run_id": None}, {"no_shell": True}, {"no_code": True},
+                      {"code": None}, {"code": False}, {"ran": "other"}):
+            with self.subTest(fault=fault), patch.dict(self.state, fault):
+                self.state["prompts"] = []
+                code, out, err = self.cli("run", "u", "ls")
+                self.assertEqual(len(self.state["prompts"]), 1)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(out, "")
+                self.assertIn("outcome unknown", err)
+                self.assertIn("do not retry", err)
+                self.assertIn("agent=bc-mine", err)
+                if "drop_reply" in fault or "run_id" in fault:
+                    self.assertNotIn("cursors", self.state)
+                else:
+                    self.assertIn("run=r", err)
+                self.assertNotIn("other", err)
+
+    def test_interrupted_wait_after_reopening_keeps_the_new_run_ids(self):
+        cloud.add(self.config, "u", "ubuntu", "bc-old", "main")
+        self.state["gone"] = "bc-old"
+        with patch.object(cloud, "time") as clock:
+            clock.monotonic.side_effect = KeyboardInterrupt
+            code, out, err = self.cli("run", "u", "ls")
+        self.assertEqual((code, out), (125, ""))
+        self.assertEqual(len(self.state["prompts"]), 1)
+        self.assertIn("outcome unknown", err)
+        self.assertIn("agent=" + self.state["created"][0]["agentId"], err)
+        self.assertIn("run=r", err)
+
+    def test_confirmed_exit_survives_later_failures_and_code_collision(self):
+        cloud.add(self.config, "u", "ubuntu", "bc-mine", "main")
+        for fault, expected in (({"code": 125}, 125), ({"bad_end": True}, 3), ({"code": 0}, 0)):
+            with self.subTest(fault=fault), patch.dict(self.state, fault):
+                self.state["prompts"] = []
+                with patch.object(cloud, "note", wraps=cloud.note, side_effect=OSError("disk full") if expected == 0 else None):
+                    code, out, err = self.cli("run", "u", "ls")
+                self.assertEqual(len(self.state["prompts"]), 1)
+                self.assertEqual((code, out), (expected, "out\n"))
+                self.assertIn("err\n", err)
+                self.assertIn(f"exitCode={expected}", err)
+                self.assertIn("agent=bc-mine", err)
+                self.assertIn("run=r", err)
+                self.assertNotIn("not submitted", err)
 
     def test_any_number_of_machines_and_the_first_is_a_platforms_default(self):
         for name in ("build", "spare"):
@@ -155,6 +261,48 @@ class Cloud(unittest.TestCase):
             self.state["artifacts"] = ["artifacts/../../escape"]
             with self.assertRaises(cloud.CloudError):
                 cloud.fetch(self.config, "u", [], out)
+
+    def test_incomplete_downloads_never_publish_or_replace(self):
+        cloud.add(self.config, "u", "ubuntu", "bc-mine", "main")
+        self.state["artifacts"] = ["artifacts/file"]
+        for fault in ({"file": b"short"}, {"size": None, "length": 8}, {"size": 0}, {"broken_chunk": True},
+                      {"size": None, "file_status": HTTPStatus.PARTIAL_CONTENT},
+                      {"size": None, "file_status": HTTPStatus.NO_CONTENT}):
+            for existing in (False, True):
+                with self.subTest(fault=fault, existing=existing), patch.dict(self.state, fault), \
+                        tempfile.TemporaryDirectory() as out:
+                    target = Path(out) / "file"
+                    if existing:
+                        target.write_bytes(b"old")
+                    code, printed, _ = self.cli("get", "u", "-o", out)
+                    if existing:
+                        self.assertEqual(target.read_bytes(), b"old")
+                    self.assertEqual(list(Path(out).iterdir()), [target] if existing else [])
+                    self.assertEqual((code, printed), (1, ""))
+
+    def test_download_publish_failure_and_success_including_empty_file(self):
+        cloud.add(self.config, "u", "ubuntu", "bc-mine", "main")
+        self.state["artifacts"] = ["artifacts/file"]
+        with tempfile.TemporaryDirectory() as out:
+            target = Path(out) / "file"
+            target.write_bytes(b"old")
+            with patch.object(cloud.os, "replace", side_effect=OSError("cannot replace")):
+                self.assertEqual(self.cli("get", "u", "-o", out)[:2], (1, ""))
+            self.assertEqual(target.read_bytes(), b"old")
+            self.assertEqual(list(Path(out).iterdir()), [target])
+            for body in (b"", b"picture"):
+                self.state.update(file=body, size=len(body))
+                self.assertEqual(self.cli("get", "u", "-o", out), (0, str(target.resolve()) + "\n", ""))
+                self.assertEqual(target.read_bytes(), body)
+                self.assertEqual(list(Path(out).iterdir()), [target])
+
+    def test_desktop_rejects_a_short_screenshot(self):
+        cloud.add(self.config, "u", "ubuntu", "bc-mine", "main")
+        self.state.update(desktop=True, file=b"short")
+        with tempfile.TemporaryDirectory() as out:
+            self.assertEqual(self.cli("desktop", "u", "look", "-o", out)[0], 1)
+            self.assertEqual(list(Path(out).iterdir()), [])
+            self.assertEqual(len(self.state["prompts"]), 1)
 
     def test_background_keep_alive_starts_only_for_due_machines_and_once(self):
         with patch.object(cloud.subprocess, "Popen") as start:

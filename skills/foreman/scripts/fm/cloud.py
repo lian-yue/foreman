@@ -14,15 +14,20 @@ API: https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import timedelta
+from http import HTTPStatus
+from http.client import HTTPException
 from pathlib import Path
 
 from . import apis, store
@@ -42,6 +47,7 @@ CHECK = {                                      # the line before every script: l
                   f'Write-Output "{UNMARKED}" }}'}
 KEEPALIVE = "date"                             # valid in every shell
 KEEPALIVE_TIMEOUT = 900                        # seconds; waking a cold machine takes a while
+RUN_ERROR = 125                                # foreman has no confirmed exit code; also a valid command exit
 GONE = ("agent_not_found", "agent_archived")   # deleted; archived or expired
 RETRY = timedelta(hours=1)                     # between background attempts at the same machine
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -61,6 +67,22 @@ class CloudError(RuntimeError):
     def __init__(self, text, code=None):
         super().__init__(text)
         self.code = code                           # the API's own error code
+
+
+@dataclass
+class Run:
+    """One submission. Keep the target before POST, then the returned id, even if later steps fail."""
+    agent: str = None
+    id: str = None
+
+    def accepted(self, reply):
+        run_id = reply.get("run", reply).get("id")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise CloudError("no valid run id received")
+        self.id = run_id
+
+    def __str__(self):
+        return f"agent={self.agent}" + (f" run={self.id}" if self.id else "")
 
 
 # ---------------------------------------------------------------- machines
@@ -114,22 +136,17 @@ class Api:
                 code = error.get("code") if isinstance(error, dict) else None
             except (ValueError, AttributeError):
                 code = None
-            raise CloudError(f"{method} {path}: HTTP {e.code} {text[:300]}", code)
+            raise CloudError(f"{method} {path}: HTTP {e.code}" + (f" ({code})" if code else ""), code)
 
     def call(self, method, path, body=None):
         with self.open(method, path, body) as reply:
             return json.loads(reply.read() or b"{}")
 
-    def prompt(self, agent, text):
-        """Start a run on an agent; its id."""
-        reply = self.call("POST", f"/agents/{agent}/runs", {"prompt": {"text": text}})
-        return reply.get("run", reply)["id"]
-
     def events(self, agent, run, timeout):
         """The run's server-sent events as (name, data), resumed after the last one when cut off."""
         last, end = None, time.monotonic() + timeout
         while time.monotonic() < end:
-            name, data = None, []
+            pending, name, data = last, None, []
             try:
                 with self.open("GET", f"/agents/{agent}/runs/{run}/stream", timeout=120, headers={
                         "Accept": "text/event-stream", **({"Last-Event-ID": last} if last else {})}) as stream:
@@ -138,16 +155,19 @@ class Api:
                         field, _, value = line.partition(":")
                         if field == "event":
                             name = value.strip()
-                        elif field == "id":
-                            last = value.strip()
+                        elif field == "id" and "\x00" not in value:
+                            pending = value.removeprefix(" ")
                         elif field == "data":
                             data.append(value.lstrip())
-                        elif not line and data:
-                            yield name, json.loads("\n".join(data))
-                            if name in ("result", "done"):
-                                return
+                        elif not line:
+                            # SSE commits the last event id at the blank line. Discard a partial block on EOF.
+                            last = pending
+                            if data:
+                                yield name, json.loads("\n".join(data))
+                                if name in ("result", "done"):
+                                    return
                             name, data = None, []
-            except OSError:                        # cut off: go on after the last event
+            except (OSError, HTTPException):       # cut off: go on after the last event
                 time.sleep(2)
         raise CloudError(f"no end of the run within {timeout} s")
 
@@ -170,26 +190,31 @@ def checked(platform, script):
     return CHECK[SHELL.get(platform, "bash")] + "\n" + script
 
 
-def open_machine(config, api, name, platform, text):
-    """A new machine on the platform's empty environment, starting with a prompt: (agent id, run id)."""
+def open_machine(config, api, name, platform, text, run):
+    """Open a machine on the platform's empty environment, starting with a prompt."""
     environment = f"foreman-{platform}"
     if environment not in {e.get("name") for e in api.call("GET", "/environments").get("items", [])}:
         api.call("POST", "/environments", {"owner": "personal", "name": environment, "repos": [],
                                            "environmentJson": json.dumps({"platform": platform})})
+    run.agent = "bc-" + str(uuid.uuid4())
     reply = api.call("POST", "/agents", {
-        "agentId": "bc-" + str(uuid.uuid4()),      # ours, so a repeated request cannot make a second machine
+        "agentId": run.agent,
         "name": name, "env": {"type": "cloud", "name": environment}, "model": config["cloud"]["model"],
         "prompt": {"text": text}})
-    return reply["agent"]["id"], reply["run"]["id"]
+    run.accepted(reply)
+    if reply["agent"]["id"] != run.agent:
+        raise CloudError("unexpected agent id received")
 
 
-def begin(config, api, name, rec, text, reopen=True):
-    """Start a prompt on a machine: (agent id, run id). One that is gone is opened again, and said so."""
+def begin(config, api, name, rec, text, run, reopen=True):
+    """Start one prompt. Only an explicit gone response permits opening a new machine."""
+    run.agent = rec["agent"]
     try:
-        return rec["agent"], api.prompt(rec["agent"], text)
+        run.accepted(api.call("POST", f"/agents/{run.agent}/runs", {"prompt": {"text": text}}))
+        return
     except CloudError as e:
         if e.code == "agent_busy":
-            raise CloudError(f"cloud machine '{name}' is still running another command; try again when it is done", e.code)
+            raise CloudError(f"cloud machine '{name}' is still running another command", e.code)
         if e.code not in GONE:
             raise
         note(name, gone=True)
@@ -197,43 +222,52 @@ def begin(config, api, name, rec, text, reopen=True):
             raise CloudError("the machine was cleaned up; it is opened again when it is next used", e.code)
     print(f"foreman: cloud machine '{name}' ({rec['platform']}) was cleaned up; opening a new, empty one. "
           "Its earlier files are lost.", file=sys.stderr, flush=True)
-    agent, run = open_machine(config, api, name, rec["platform"], text)
-    note(name, agent=agent, gone=False, used=store.stamp(store.now()))
-    return agent, run
+    open_machine(config, api, name, rec["platform"], text, run)
+    note(name, agent=run.agent, gone=False, used=store.stamp(store.now()))
 
 
-def execute(config, name, script, timeout, reopen=True):
-    """Run a script on a machine: (stdout, stderr, exit code)."""
+def execute(config, name, script, timeout, reopen=True, *, run=None):
+    """Return (stdout, stderr, exit code). A caller can keep the ids in its own fresh Run."""
     name, rec = find(name)
     api, script = api_of(config, rec), checked(rec["platform"], script)
-    agent, run = begin(config, api, name, rec, shell_prompt(rec["platform"], script), reopen)
-    ran = None
-    for event, data in api.events(agent, run, timeout):
-        call = data.get("toolCall") or {} if event == "interaction_update" else {}
-        if ran is None and data.get("type") == "tool-call-completed" and call.get("type") == "shell":
-            ran = call                             # go on to the run's end: until then the machine refuses another
-        elif event == "result" and ran is None:
-            raise CloudError(f"nothing was run: {data.get('status')} {data.get('text', '')[:300]}")
-    if ran is None:
-        raise CloudError("nothing was run")
-    out, err, code = shell_result(ran, script)
+    run = run or Run()
+    begin(config, api, name, rec, shell_prompt(rec["platform"], script), run, reopen)
+    result = None
+    try:
+        for event, data in api.events(run.agent, run.id, timeout):
+            if result is None and event == "interaction_update" and data.get("type") == "tool-call-completed":
+                call = data.get("toolCall") or {}
+                if call.get("type") == "shell":
+                    # Keep the result now, but wait for the run to end before the machine takes another.
+                    result = shell_result(call, script)
+    except (CloudError, OSError, HTTPException, ValueError, KeyboardInterrupt) as e:
+        if result is None:
+            raise
+        print(f"foreman: cloud: {run} exitCode={result[2]}, waiting for run end failed ({type(e).__name__})",
+              file=sys.stderr)
+    if result is None:
+        raise CloudError("no shell result received")
+    out, err, code = result
     first, _, rest = out.partition("\n")
     if first.strip() == UNMARKED:
         out = rest
-        if rec.get("marked") and agent == rec["agent"]:
+        if rec.get("marked") and run.agent == rec["agent"]:
             print(f"foreman: the disk of cloud machine '{name}' ({rec['platform']}) was cleared; it starts empty. "
                   "Its earlier files are lost.", file=sys.stderr, flush=True)
-    note(name, used=store.stamp(store.now()), marked=True)
+    try:
+        note(name, used=store.stamp(store.now()), marked=True)
+    except (OSError, SystemExit, KeyboardInterrupt) as e:
+        print(f"foreman: cloud: {run} exitCode={code}, saving machine state failed ({type(e).__name__})", file=sys.stderr)
     return out, err, code
 
 
 def shell_result(call, script):
     ran = (call.get("args") or {}).get("command", "")
     if ran.strip() != script.strip():
-        raise CloudError(f"the machine's agent ran something else: {ran[:300]}")
+        raise CloudError("the machine's agent ran something else")
     value = (call.get("result") or {}).get("value") or {}
-    if "exitCode" not in value:                    # refused, or moved to the background after ten minutes
-        raise CloudError("the command has no exit code: " + json.dumps(call.get("result"), ensure_ascii=False)[:600])
+    if type(value.get("exitCode")) is not int:      # missing for a command moved to the background
+        raise CloudError("no valid exitCode received")
     return value.get("stdout") or "", value.get("stderr") or "", value["exitCode"]
 
 
@@ -243,7 +277,9 @@ def desktop(config, name, task, folder, timeout):
     api = api_of(config, rec)
     shot = f"desktop-{store.now():%Y%m%d-%H%M%S}.png"
     status = None
-    for event, data in api.events(*begin(config, api, name, rec, DESKTOP.format(task=task, name=shot)), timeout):
+    run = Run()
+    begin(config, api, name, rec, DESKTOP.format(task=task, name=shot), run)
+    for event, data in api.events(run.agent, run.id, timeout):
         if event == "result":
             status = data.get("status")
             print(data.get("text", ""))
@@ -263,13 +299,35 @@ def fetch(config, name, paths, folder):
             raise CloudError(f"refusing to write outside {root}: {path}")
         link = api.call("GET", f"/agents/{rec['agent']}/artifacts/download?path={urllib.parse.quote(path)}")["url"]
         target.parent.mkdir(parents=True, exist_ok=True)
-        # A presigned link: the API key must not go along.
-        with urllib.request.urlopen(urllib.request.Request(link, headers={"User-Agent": UA}), timeout=120) as reply, \
-                open(target, "wb") as out:
-            for chunk in iter(lambda: reply.read(1 << 20), b""):
-                out.write(chunk)
+        download(link, target, there[path])
         print(target)
     return [p for p in wanted if p not in there]
+
+
+def download(link, target, size):
+    """Publish one artifact after the transfer and close succeed, checking both available lengths."""
+    if isinstance(size, str) and size.isascii() and size.isdecimal():
+        size = int(size)
+    if size is not None and (type(size) is not int or size < 0):
+        raise CloudError(f"invalid sizeBytes for {target}")
+    # The link is presigned. Do not send the API key.
+    request = urllib.request.Request(link, headers={"User-Agent": UA})
+    tmp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+    try:
+        with tmp, urllib.request.urlopen(request, timeout=120) as reply:
+            # This GET requests the entire artifact. A partial response has its own length.
+            if reply.status != HTTPStatus.OK:
+                raise CloudError(f"{target}: expected a full download, received HTTP {reply.status}")
+            length = reply.length                  # HTTPResponse decrements it as the body is read
+            shutil.copyfileobj(reply, tmp)
+            actual = tmp.tell()
+            for expected in (size, length):
+                if expected is not None and actual != expected:
+                    raise CloudError(f"{target}: expected {expected} bytes, received {actual}")
+        os.replace(tmp.name, target)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
 
 
 def add(config, name, platform, agent, account):
@@ -280,7 +338,9 @@ def add(config, name, platform, agent, account):
     if agent:
         api.call("GET", f"/agents/{agent}")        # it exists and belongs to this key
     else:
-        agent, _ = open_machine(config, api, name, platform, shell_prompt(platform, checked(platform, KEEPALIVE)))
+        run = Run()
+        open_machine(config, api, name, platform, shell_prompt(platform, checked(platform, KEEPALIVE)), run)
+        agent = run.agent
     store.update_json(FILE, lambda d: d.setdefault("machines", {}).__setitem__(name, {
         "agent": agent, "platform": platform, "account": account, "used": store.stamp(store.now())}))
     return agent
@@ -365,7 +425,8 @@ def register(sub):
     action("list", "the registered machines and when each was last used", _list)
     p = action("remove", "forget a machine here (the cloud agent itself stays)", _remove)
     p.add_argument("machine", metavar="NAME")
-    p = action("run", "run a command there; prints its output, exits with its code (125: not run)", _execute)
+    p = action("run", f"run a command there, returning its exit code ({RUN_ERROR} also signals foreman errors, see stderr)",
+               _execute)
     machine(p)
     p.add_argument("text", nargs="*", metavar="COMMAND")
     p.add_argument("-f", "--file", help="a local script file instead")
@@ -388,9 +449,9 @@ def register(sub):
 def _run(fn, args):
     try:
         sys.exit(fn(store.load_config(), args) or 0)
-    except (CloudError, OSError) as e:
+    except (CloudError, OSError, HTTPException, ValueError) as e:
         print(f"foreman: cloud: {e}", file=sys.stderr)
-        sys.exit(125 if args.action == "run" else 1)
+        sys.exit(RUN_ERROR if args.action == "run" else 1)
 
 
 def _key(config, args):
@@ -424,12 +485,27 @@ def _remove(config, args):
 
 
 def _execute(config, args):
-    script = Path(args.file).read_text(encoding="utf-8") if args.file else " ".join(args.text)
-    if not script.strip():
-        raise CloudError("give a command or -f FILE")
-    out, err, code = execute(config, args.machine, script, args.timeout or config["cloud"]["timeout_seconds"])
-    sys.stdout.write(out)
-    sys.stderr.write(err)
+    run = Run()
+    try:
+        script = Path(args.file).read_text(encoding="utf-8") if args.file else " ".join(args.text)
+        if not script.strip():
+            raise CloudError("give a command or -f FILE")
+        out, err, code = execute(config, args.machine, script, args.timeout or config["cloud"]["timeout_seconds"], run=run)
+    except (CloudError, OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError,
+            KeyboardInterrupt, SystemExit) as e:
+        if run.agent is None:
+            raise CloudError(f"command not submitted: {e}") from e
+        reason = str(e) if isinstance(e, CloudError) else type(e).__name__
+        raise CloudError(f"command outcome unknown ({run}): {reason}. Check the original run, do not retry.") from e
+    try:
+        sys.stdout.write(out)
+        sys.stderr.write(err)
+    except (OSError, ValueError, KeyboardInterrupt) as e:
+        print(f"foreman: cloud: {run} exitCode={code}, writing output failed ({type(e).__name__})", file=sys.stderr)
+    else:
+        if code == RUN_ERROR:
+            separator = "\n" if err and not err.endswith("\n") else ""
+            print(f"{separator}foreman: cloud: {run} exitCode={code}", file=sys.stderr)
     return code
 
 
